@@ -689,8 +689,8 @@ else {
             }
         }
         if($dateIndex<0) continue;
-        $time='';
-        for($i=$dateIndex+1;$i<count($vals);$i++) if(preg_match('/^\\s*(\\d{1,2}:\\d{2})\\s*$/u',$vals[$i],$tm)) { $time=$tm[1]; break; }
+        $time=''; $timeIndex=-1;
+        for($i=$dateIndex+1;$i<count($vals);$i++) if(preg_match('/^\\s*(\\d{1,2}:\\d{2})\\s*$/u',$vals[$i],$tm)) { $time=$tm[1]; $timeIndex=$i; break; }
         // Normally the home and away columns immediately follow date and time.
         $teamCells=[];
         for($i=$dateIndex+1;$i<count($vals);$i++) {
@@ -703,10 +703,16 @@ else {
         $home=$teamCells[0]; $away=$teamCells[1];
         // The result is usually the final visible cell; fall back to the last score/status token in the row.
         $result='';
-        for($i=count($vals)-1;$i>$dateIndex;$i--) if(preg_match('/^(\\d+\\s*[-–:]\\s*\\d+|HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?)$/iu',trim($vals[$i]))) { $result=trim($vals[$i]); break; }
+        // Kampstart (fx 15:00) må ikke læses som et resultat (15-0).
+        for($i=count($vals)-1;$i>$dateIndex;$i--) {
+            if($i===$timeIndex) continue;
+            $cand=trim($vals[$i]);
+            if(preg_match('/^\\d{1,2}:\\d{2}$/u',$cand)) continue;
+            if(preg_match('/^(\\d+\\s*[-–]\\s*\\d+|HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?)$/iu',$cand)) { $result=$cand; break; }
+        }
         if($home===''||$away===''||strcasecmp($home,'Oversidder')===0||strcasecmp($away,'Oversidder')===0) continue;
         $scoreHome=null; $scoreAway=null;
-        if(preg_match('/(\\d+)\\s*[-–:]\\s*(\\d+)/u',$result,$sm)) { $scoreHome=(int)$sm[1]; $scoreAway=(int)$sm[2]; }
+        if(preg_match('/(\\d+)\\s*[-–]\\s*(\\d+)/u',$result,$sm)) { $scoreHome=(int)$sm[1]; $scoreAway=(int)$sm[2]; }
         // Fremtidige kampe må ikke klassificeres som spillede, selv hvis kildens scorefelt er udfyldt.
         $hasResult=($scoreHome!==null&&$scoreAway!==null)||preg_match('/^(HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?)$/iu',$result);
         $played=($date!=='' && $date<=$today && $hasResult);
@@ -756,7 +762,8 @@ $overviewAddMatch=function($m) use (&$aligaTeamMatches,$overviewToday,$overviewL
     $aligaTeamMatches[]=[
       'id'=>(string)($m['id']??''),'date'=>$date,'time'=>(string)($m['time']??''),
       'home'=>(string)$m['home'],'away'=>(string)$m['away'],
-      'homeScore'=>$m['homeScore']??null,'awayScore'=>$m['awayScore']??null,
+      // Kommende kampe vises aldrig med score, uanset hvad kilden indeholder.
+      'homeScore'=>$played?($m['homeScore']??null):null,'awayScore'=>$played?($m['awayScore']??null):null,
       'played'=>$played,'competition'=>(string)($m['competition']??''),'round'=>(string)($m['round']??''),
       'homeLogo'=>(string)($m['homeLogo']??''),'awayLogo'=>(string)($m['awayLogo']??'')
     ];
@@ -1098,7 +1105,7 @@ function showAligaHoldTeam(button){
  function isPlayed(m){var d=dateObj(m.date);return !!m.played&&!!d&&d<=today;}
  var played=selected.filter(isPlayed).sort(function(a,b){return (b.date+' '+(b.time||'')).localeCompare(a.date+' '+(a.time||''));}).slice(0,5);
  var upcoming=selected.filter(function(m){var d=dateObj(m.date);return !isPlayed(m)&&d&&d>=today&&d<=limit;}).sort(function(a,b){return (a.date+' '+(a.time||'')).localeCompare(b.date+' '+(b.time||''));});
- function render(m){var d=dateObj(m.date),date=d?d.toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):m.date;var score=(m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–';return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+escapeEuropa(date)+(m.time?' · '+escapeEuropa(m.time):'')+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.competition||'Turnering')+(m.round?' · '+escapeEuropa(m.round):'')+'</div></div><div class="aliga-europa-match-score">'+score+'</div></div>';}
+ function render(m){var d=dateObj(m.date),date=d?d.toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):m.date;var score=(isPlayed(m)&&m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–';return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+escapeEuropa(date)+(m.time?' · '+escapeEuropa(m.time):'')+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.competition||'Turnering')+(m.round?' · '+escapeEuropa(m.round):'')+'</div></div><div class="aliga-europa-match-score">'+score+'</div></div>';}
  var html='<h3>'+escapeEuropa(name)+'</h3><div class="aliga-europa-detail-sub">Kampe på tværs af turneringer · seneste 5 spillede kampe</div><div class="aliga-europa-group-title">Seneste spillede kampe</div>';
  html+=played.length?played.map(render).join(''):'<div class="aliga-europa-empty">Ingen spillede kampe fundet i de tilgængelige turneringsdata.</div>';
  html+='<div class="aliga-europa-group-title">Kommende kampe · næste 3 måneder</div>';
