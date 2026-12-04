@@ -1,0 +1,1249 @@
+<?php
+function aligaFetch($url) {
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER=>true, CURLOPT_FOLLOWLOCATION=>true, CURLOPT_CONNECTTIMEOUT=>10, CURLOPT_TIMEOUT=>30, CURLOPT_USERAGENT=>'Mozilla/5.0', CURLOPT_HTTPHEADER=>['Cache-Control: no-cache','Pragma: no-cache']]);
+    $html = curl_exec($ch); $status = curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+    return ($html !== false && $status == 200) ? $html : false;
+}
+function aligaFetchUefa($url) {
+    $ch=curl_init($url);
+    curl_setopt_array($ch,[
+        CURLOPT_RETURNTRANSFER=>true,
+        CURLOPT_FOLLOWLOCATION=>true,
+        CURLOPT_CONNECTTIMEOUT=>12,
+        CURLOPT_TIMEOUT=>35,
+        CURLOPT_USERAGENT=>'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36',
+        CURLOPT_HTTPHEADER=>[
+            'Accept: application/json, text/plain, */*',
+            'Origin: https://www.uefa.com',
+            'Referer: https://www.uefa.com/'
+        ]
+    ]);
+    $body=curl_exec($ch);
+    $http=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return ($body!==false && $http>=200 && $http<300) ? $body : false;
+}
+function aligaDom($html) { libxml_use_internal_errors(true); $d=new DOMDocument(); $d->loadHTML('<?xml encoding="UTF-8">'.$html); return new DOMXPath($d); }
+function aligaText($xp,$q,$ctx) { $n=$xp->query($q,$ctx); return $n->length ? trim($n->item(0)->textContent) : ''; }
+function aligaClass($el,$name) { return preg_match('/(?:^|\s)'.preg_quote($name,'/').'(?:\s|$)/',$el->getAttribute('class'))===1; }
+function aligaAbs($href) { return strpos($href,'http')===0 ? $href : 'https://www.a-liga.dk'.$href; }
+function boldAbs($href) { return strpos($href,'http')===0 ? $href : 'https://bold.dk'.$href; }
+function boldTeamName($team) { return isset($team['name']) ? (string)$team['name'] : ''; }
+
+// Databasekonfiguration og administration af LivescoreIDs.
+$config=is_file(__DIR__.'/config.php')?require __DIR__.'/config.php':[];
+$liveIds=[]; $liveIdsError=''; $pdo=null; $actualTable=(string)($config['tables']['LivescoreIDs']??'');
+if (!empty($config['db']) && $actualTable!=='' && preg_match('/^[A-Za-z0-9_]+$/',$actualTable)) {
+ try {
+  $db=$config['db']; $pdo=new PDO('mysql:host='.$db['host'].';dbname='.$db['database'].';charset='.($db['charset']??'utf8mb4'),$db['user'],$db['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
+  $loadIds=function() use($pdo,$actualTable){return $pdo->query("SELECT ID,TurneringsID,GruppeID,StageID,Turnering,Beskrivelse FROM `{$actualTable}` ORDER BY ID DESC")->fetchAll();};
+  if($_SERVER['REQUEST_METHOD']==='POST' && isset($_POST['live_ids_action'])) {
+   $action=(string)$_POST['live_ids_action']; $id=(int)($_POST['ID']??0);
+   if($action==='delete'){$q=$pdo->prepare("DELETE FROM `{$actualTable}` WHERE ID=?");$q->execute([$id]);}
+   else {
+    $tid=(int)($_POST['TurneringsID']??-1);$gid=(int)($_POST['GruppeID']??-1);$sid=(int)($_POST['StageID']??-1);$name=trim((string)($_POST['Turnering']??''));$description=trim((string)($_POST['Beskrivelse']??''));
+    if($tid===0)$tid=-1;if($gid===0)$gid=-1;if($sid===0)$sid=-1;
+    if($description===''){$description=$name!==''?$name:($tid>0?'TurneringsID':($gid>0?'GruppeID':'StageID'));}
+    if($tid < -1 || $gid < -1 || $sid < -1)throw new RuntimeException('ID-felter skal være -1 eller et positivt ID.');
+    if($action==='add'){$q=$pdo->prepare("SELECT ID FROM `{$actualTable}` WHERE TurneringsID=? AND GruppeID=? AND StageID=? AND Turnering=? LIMIT 1");$q->execute([$tid,$gid,$sid,$name]);if(!$q->fetch()){$q=$pdo->prepare("INSERT INTO `{$actualTable}` (TurneringsID,GruppeID,StageID,Turnering,Beskrivelse) VALUES (?,?,?,?,?)");$q->execute([$tid,$gid,$sid,$name,$description]);}}
+    elseif($action==='update'){$q=$pdo->prepare("UPDATE `{$actualTable}` SET TurneringsID=?,GruppeID=?,StageID=?,Turnering=?,Beskrivelse=? WHERE ID=?");$q->execute([$tid,$gid,$sid,$name,$description,$id]);}
+   }
+   header('Location: '.$_SERVER['PHP_SELF'].'?view=live#aligaViewLive');exit;
+  }
+  $liveIds=$loadIds();
+ } catch(Throwable $e){$liveIdsError=$e->getMessage();}
+} else {$liveIdsError='Kontrollér databaseoplysningerne og tables["LivescoreIDs"] i config.php.';}
+
+// Livescore fra Bold.dk – filtreret via tabellen LivescoreIDs
+$liveMatches=[]; $allLiveMatches=[]; $liveScoreError=false;
+$boldNow=new DateTime('now',new DateTimeZone('Europe/Copenhagen'));
+$boldDate=$boldNow->format('Y-m-d');
+$boldDisplayDate=$boldNow->format('d.m.Y');
+$boldUrl='https://api.bold.dk/aggregator/v1/apps/page/matches?date='.rawurlencode($boldDate).'&limit=1001&page=1&has_pagination=0';
+$boldJson=aligaFetch($boldUrl);
+if ($boldJson===false) {
+    $liveScoreError=true;
+} else {
+    $boldData=json_decode($boldJson,true);
+    if (!is_array($boldData) || !isset($boldData['matches']) || !is_array($boldData['matches'])) {
+        $liveScoreError=true;
+    } else {
+        foreach ($boldData['matches'] as $entry) {
+            $match=$entry['match']??[]; $tournament=$entry['tournament']??[];
+            $home=$match['home_team']??[]; $away=$match['away_team']??[];
+            // Gem alle dagens kampe separat, så turnerings- og gruppe-ID'er kan ses i fejlsøgning.
+            $group=$match['group']??$entry['group']??$tournament['group']??[];
+            $stage=$match['stage']??$entry['stage']??$tournament['stage']??[];
+            $allLiveMatches[]=[
+                'matchId'=>(string)($match['id']??$entry['id']??''),
+                'tournamentId'=>(string)($tournament['id']??$match['tournament_id']??$entry['tournament_id']??''),
+                'tournament'=>(string)($tournament['name']??$tournament['title']??$tournament['short_name']??''),
+                'groupId'=>(string)($group['id']??$match['group_id']??$entry['group_id']??$match['groupId']??''),
+                'group'=>(string)($group['name']??$group['title']??$group['short_name']??''),
+                'stageId'=>(string)($stage['id']??$match['stage_id']??$entry['stage_id']??''),
+                'stage'=>(string)($stage['name']??$stage['title']??''),
+                'round'=>(string)($match['round']??$match['round_name']??''),
+                'home'=>boldTeamName($home),'away'=>boldTeamName($away),
+                'date'=>(string)($match['date']??''),
+                'status'=>(string)($match['status_type']??''),
+                'homeScore'=>$home['score']??null,'awayScore'=>$away['score']??null
+            ];
+            $tid=(int)($tournament['id']??$match['tournament_id']??$entry['tournament_id']??0); $gid=(int)($group['id']??$match['group_id']??$entry['group_id']??$match['groupId']??0); $sid=(int)($stage['id']??$match['stage_id']??$entry['stage_id']??0); $allowed=false;
+            foreach($liveIds as $saved){if(((int)$saved['TurneringsID']===-1||(int)$saved['TurneringsID']===$tid) && ((int)$saved['GruppeID']===-1||(int)$saved['GruppeID']===$gid) && ((int)$saved['StageID']===-1||(int)$saved['StageID']===$sid)){$allowed=true;break;}}
+            if(!$allowed) continue;
+            $status=(string)($match['status_type']??'');
+            $statusShort=(string)($match['status_short']??'');
+            $date=(string)($match['date']??'');
+            $timestamp=$date!==''?strtotime($date):false;
+            $liveMatches[]=[
+                'home'=>boldTeamName($home),'away'=>boldTeamName($away),
+                'homeScore'=>$home['score']??null,'awayScore'=>$away['score']??null,
+                'status'=>$status,'statusShort'=>$statusShort,
+                'time'=>$match['time']??null,'estimatedTime'=>(bool)($match['estimatedTime']??false),
+                'date'=>$date,'kickoff'=>$timestamp!==false?date('H:i',$timestamp):'',
+                'link'=>boldAbs((string)($match['url']??'')),
+                'round'=>(string)($match['round']??'')
+            ];
+        }
+        usort($liveMatches,function($a,$b){ return strcmp($a['date'],$b['date']); });
+    }
+}
+
+// UEFA ranking for kvindernes nationale forbund (sæson 2026/27 / år 2027)
+$uefaRows=[]; $uefaDenmark=null; $uefaRankingError=false; $uefaValueHeaders=[]; $uefaLastUpdate='';
+$uefaUrl='https://comp.uefa.com/v2/coefficients?coefficientRange=OVERALL&coefficientType=WOMEN_ASSOCIATION&language=EN&page=1&pagesize=100&seasonYear=2027';
+$uefaJson=aligaFetch($uefaUrl);
+if ($uefaJson===false) {
+    $uefaRankingError=true;
+} else {
+    $uefaData=json_decode($uefaJson,true);
+    $uefaMembers=$uefaData['data']['members']??null;
+    if (!is_array($uefaMembers)) {
+        $uefaRankingError=true;
+    } else {
+        $uefaLastUpdate=(string)($uefaData['data']['lastUpdateDate']??'');
+        // API'et leverer sæsonerne i faldende rækkefølge (2027 = 2026/27).
+        $uefaValueHeaders=['Samlet'];
+        foreach ([2027,2026,2025,2024,2023] as $seasonYear) {
+            $uefaValueHeaders[]=($seasonYear-1).'/'.substr((string)$seasonYear,-2);
+        }
+        foreach ($uefaMembers as $item) {
+            $member=$item['member']??[];
+            $overall=$item['overallRanking']??[];
+            $country=trim((string)($member['countryName']??''));
+            if ($country==='') continue;
+            $seasonPoints=[];
+            foreach (($item['seasonRankings']??[]) as $season) {
+                $year=(int)($season['seasonYear']??0);
+                if ($year>=2023 && $year<=2027) {
+                    $seasonPoints[$year]=$season['nationalAssociationPoints']??null;
+                }
+            }
+            $values=[isset($overall['totalPoints'])?number_format((float)$overall['totalPoints'],3,'.',''):''];
+            foreach ([2027,2026,2025,2024,2023] as $year) {
+                $values[]=array_key_exists($year,$seasonPoints) && $seasonPoints[$year]!==null
+                    ? number_format((float)$seasonPoints[$year],3,'.','') : '—';
+            }
+            $entry=[
+                'rank'=>(int)($overall['position']??0),
+                'country'=>$country,
+                'countryCode'=>(string)($member['countryCode']??''),
+                'values'=>$values,
+                'total'=>isset($overall['totalPoints'])?(float)$overall['totalPoints']:null
+            ];
+            $uefaRows[]=$entry;
+            if (strcasecmp($country,'Denmark')===0 || strtoupper($entry['countryCode'])==='DEN') $uefaDenmark=$entry;
+        }
+        usort($uefaRows,function($a,$b){ return $a['rank']<=>$b['rank']; });
+        if (!$uefaRows) $uefaRankingError=true;
+    }
+}
+// UEFA club ranking for kvindeklubber (sæson 2026/27 / år 2027)
+$uefaClubRows=[]; $uefaClubDanish=[]; $uefaClubRankingError=false; $uefaClubValueHeaders=[]; $uefaClubLastUpdate='';
+$uefaClubUrl='https://comp.uefa.com/v2/coefficients?coefficientRange=OVERALL&coefficientType=WOMEN_CLUB&language=EN&page=1&pagesize=200&seasonYear=2027';
+$uefaClubJson=aligaFetch($uefaClubUrl);
+if ($uefaClubJson===false) {
+    $uefaClubRankingError=true;
+} else {
+    $uefaClubData=json_decode($uefaClubJson,true);
+    $uefaClubMembers=$uefaClubData['data']['members']??null;
+    if (!is_array($uefaClubMembers)) {
+        $uefaClubRankingError=true;
+    } else {
+        $uefaClubLastUpdate=(string)($uefaClubData['data']['lastUpdateDate']??'');
+        $uefaClubValueHeaders=['Samlet'];
+        foreach ([2027,2026,2025,2024,2023] as $seasonYear) {
+            $uefaClubValueHeaders[]=($seasonYear-1).'/'.substr((string)$seasonYear,-2);
+        }
+        foreach ($uefaClubMembers as $item) {
+            $member=$item['member']??[];
+            $overall=$item['overallRanking']??[];
+            $club=trim((string)($member['displayName']??$member['displayOfficialName']??''));
+            if ($club==='') continue;
+            $seasonPoints=[];
+            foreach (($item['seasonRankings']??[]) as $season) {
+                $year=(int)($season['seasonYear']??0);
+                if ($year>=2023 && $year<=2027) $seasonPoints[$year]=$season['totalPoints']??null;
+            }
+            $values=[isset($overall['totalPoints'])?number_format((float)$overall['totalPoints'],3,'.',''):''];
+            foreach ([2027,2026,2025,2024,2023] as $year) {
+                $values[]=array_key_exists($year,$seasonPoints) && $seasonPoints[$year]!==null
+                    ? number_format((float)$seasonPoints[$year],3,'.','') : '—';
+            }
+            $entry=[
+                'rank'=>(int)($overall['position']??0),
+                'club'=>$club,
+                'country'=>trim((string)($member['countryName']??'')),
+                'countryCode'=>strtoupper((string)($member['countryCode']??'')),
+                'logo'=>(string)($member['logoUrl']??''),
+                'competition'=>(string)($item['competition']['displayName']??''),
+                'values'=>$values,
+                'total'=>isset($overall['totalPoints'])?(float)$overall['totalPoints']:null
+            ];
+            $uefaClubRows[]=$entry;
+            if ($entry['countryCode']==='DEN') $uefaClubDanish[]=$entry;
+        }
+        usort($uefaClubRows,function($a,$b){ return $a['rank']<=>$b['rank']; });
+        usort($uefaClubDanish,function($a,$b){ return $a['rank']<=>$b['rank']; });
+        if (!$uefaClubRows) $uefaClubRankingError=true;
+    }
+}
+
+
+// UEFA Women's Champions League – ligafase / grundspil (sæson 2026/27)
+$clRows=[]; $clDanish=[]; $clRankingError=false; $clRoundName=''; $clStatus=''; $clDateFrom=''; $clDateTo='';
+$clUrl='https://standings.uefa.com/v1/standings?competitionId=28&seasonYear=2027';
+$clJson=aligaFetch($clUrl);
+if ($clJson===false) {
+    $clRankingError=true;
+} else {
+    $clData=json_decode($clJson,true);
+    $clGroup=$clData[0]['group']??[];
+    $clRound=$clData[0]['round']??[];
+    $clItems=$clData[0]['items']??null;
+    if (!is_array($clItems)) {
+        $clRankingError=true;
+    } else {
+        $clRoundName=(string)($clRound['metaData']['name']??'');
+        $clStatus=(string)($clData[0]['status']??'');
+        $clDateFrom=(string)($clRound['dateFrom']??'');
+        $clDateTo=(string)($clRound['dateTo']??'');
+        $clLabels=[];
+        foreach (($clData[0]['qualificationLabels']??[]) as $label) {
+            $id=(string)($label['labelId']??'');
+            $name=(string)($label['translations']['labelName']['EN']??'');
+            if ($id!=='') $clLabels[$id]=$name;
+        }
+        foreach ($clItems as $item) {
+            $team=$item['team']??[];
+            $name=trim((string)($team['translations']['displayName']['EN']??$team['internationalName']??''));
+            if ($name==='') continue;
+            $entry=[
+                'id'=>(string)($team['id']??$item['teamId']??''), 'rank'=>(int)($item['rank']??0), 'name'=>$name,
+                'country'=>trim((string)($team['translations']['countryName']['EN']??'')),
+                'countryCode'=>strtoupper((string)($team['countryCode']??'')),
+                'logo'=>(string)($team['logoUrl']??$team['mediumLogoUrl']??''),
+                'played'=>(int)($item['played']??0), 'won'=>(int)($item['won']??0),
+                'drawn'=>(int)($item['drawn']??0), 'lost'=>(int)($item['lost']??0),
+                'gf'=>(int)($item['goalsFor']??0), 'ga'=>(int)($item['goalsAgainst']??0),
+                'gd'=>(int)($item['goalDifference']??0), 'points'=>(float)($item['points']??0),
+                'qualification'=>(string)($clLabels[(string)($item['qualificationLabelId']??'')]??''),
+                'qualified'=>(bool)($item['qualified']??false), 'live'=>(bool)($item['isLive']??false)
+            ];
+            $clRows[]=$entry;
+            if ($entry['countryCode']==='DEN') $clDanish[]=$entry;
+        }
+        usort($clRows,function($a,$b){ return $a['rank']<=>$b['rank']; });
+        usort($clDanish,function($a,$b){ return $a['rank']<=>$b['rank']; });
+        if (!$clRows) $clRankingError=true;
+    }
+}
+
+// UEFA Women's Champions League – holdoversigt og kampe (sæson 2026/27).
+$clHoldTeams=[]; $clHoldMatches=[]; $clHoldError=false; $clHoldMatchError=false;
+// Hent samtlige klubber, der er registreret som deltagere i Champions League 2026/27.
+$clTeamsUrl='https://comp.uefa.com/v2/teams?competitionId=28&limit=100&offset=0&phase=ALL&seasonYear=2027';
+$clTeamsBody=aligaFetchUefa($clTeamsUrl);
+$clTeamsData=$clTeamsBody!==false?json_decode($clTeamsBody,true):null;
+if(is_array($clTeamsData)) {
+    $clTeamList=$clTeamsData['data']??$clTeamsData['teams']??$clTeamsData;
+    if(is_array($clTeamList)&&isset($clTeamList['teams'])&&is_array($clTeamList['teams'])) $clTeamList=$clTeamList['teams'];
+    if(is_array($clTeamList)) foreach($clTeamList as $t) {
+        if(!is_array($t)||empty($t['id'])) continue; $id=(string)$t['id'];
+        $clHoldTeams[$id]=[
+            'id'=>$id,'name'=>(string)($t['internationalName']??$t['translations']['displayName']['EN']??''),
+            'country'=>(string)($t['translations']['countryName']['EN']??''),
+            'countryCode'=>strtoupper((string)($t['countryCode']??'')),
+            'logo'=>(string)($t['logoUrl']??$t['mediumLogoUrl']??''),'rank'=>null,'played'=>0,
+            'active'=>false,'progress'=>'Status afventer'
+        ];
+    }
+}
+// Brug stillingsdata som supplement, hvis hold-endpointet ikke leverer en klub.
+foreach($clRows as $team) {
+    if(($team['id']??'')==='') continue; $id=(string)$team['id'];
+    if(!isset($clHoldTeams[$id])) $clHoldTeams[$id]=[
+        'id'=>$id,'name'=>$team['name'],'country'=>$team['country']??'',
+        'countryCode'=>$team['countryCode']??'','logo'=>$team['logo']??'',
+        'rank'=>$team['rank']??null,'played'=>$team['played']??0,'active'=>false,'progress'=>'Ligafase'
+    ];
+    else { $clHoldTeams[$id]['rank']=$team['rank']??null; $clHoldTeams[$id]['played']=$team['played']??0; }
+}
+// Hent kampene i sæsonens datointerval. UEFA returnerer højst 50 pr. side.
+$clMatchSeen=[];
+foreach([0,50,100,150] as $offset) {
+    $clMatchesUrl='https://match.uefa.com/v5/matches?competitionId=28&fromDate=2026-07-01&limit=50&offset='.$offset.'&order=ASC&phase=ALL&seasonYear=2027&toDate=2027-06-30&utcOffset=1';
+    $clMatchesBody=aligaFetchUefa($clMatchesUrl);
+    if($clMatchesBody===false) { if($offset===0) $clHoldMatchError=true; continue; }
+    $clMatchesData=json_decode($clMatchesBody,true);
+    if(!is_array($clMatchesData)) { if($offset===0) $clHoldMatchError=true; continue; }
+    $clMatchList=$clMatchesData['data']??$clMatchesData['matches']??$clMatchesData;
+    if(is_array($clMatchList)&&isset($clMatchList['matches'])&&is_array($clMatchList['matches'])) $clMatchList=$clMatchList['matches'];
+    if(!is_array($clMatchList)) continue;
+    foreach($clMatchList as $m) {
+        if(!is_array($m)) continue;
+        $home=$m['homeTeam']??[]; $away=$m['awayTeam']??[];
+        if(!is_array($home)||!is_array($away)) continue;
+        $homeId=(string)($home['id']??''); $awayId=(string)($away['id']??'');
+        $date=(string)($m['kickOffTime']['dateTime']??$m['kickOffTime']['date']??'');
+        $matchId=(string)($m['id']??'');
+        if($matchId==='' ) $matchId=implode('|',[$homeId,$awayId,$date]);
+        if(isset($clMatchSeen[$matchId])) continue; $clMatchSeen[$matchId]=true;
+        $score=$m['score']['regular']??$m['score']['total']??[]; if(!is_array($score)) $score=[];
+        $round=$m['round']['metaData']['name']??$m['round']['translations']['name']['EN']??$m['round']['name']??'';
+        $clHoldMatches[]=[
+            'id'=>$matchId,'homeId'=>$homeId,'awayId'=>$awayId,
+            'home'=>(string)($home['internationalName']??$home['translations']['displayName']['EN']??''),
+            'away'=>(string)($away['internationalName']??$away['translations']['displayName']['EN']??''),
+            'homeLogo'=>(string)($home['logoUrl']??$home['mediumLogoUrl']??''),
+            'awayLogo'=>(string)($away['logoUrl']??$away['mediumLogoUrl']??''),
+            'date'=>$date,'status'=>strtoupper((string)($m['status']??'')),
+            'homeScore'=>$score['home']??null,'awayScore'=>$score['away']??null,
+            'round'=>(string)$round
+        ];
+    }
+    if(count($clMatchList)<50) break;
+}
+usort($clHoldMatches,function($a,$b){return strcmp($a['date'],$b['date']);});
+// Udled status og senest nåede runde ud fra kampene: hold med en kommende kamp står øverst.
+$clTeamProgress=[]; $clNow=time();
+foreach($clHoldMatches as $m) {
+    foreach(['homeId','awayId'] as $side) {
+        $id=(string)($m[$side]??''); if($id==='') continue;
+        if(!isset($clTeamProgress[$id])) $clTeamProgress[$id]=['active'=>false,'round'=>'','latestDate'=>''];
+        $dateTs=!empty($m['date'])?strtotime($m['date']):false;
+        $isPlayed=in_array($m['status'],['FINISHED','AWARDED','ABANDONED'],true) || (($m['homeScore']!==null&&$m['awayScore']!==null)&&$dateTs!==false&&$dateTs<$clNow);
+        if(!$isPlayed && $dateTs!==false && $dateTs>=$clNow) $clTeamProgress[$id]['active']=true;
+        if($dateTs!==false && ($clTeamProgress[$id]['latestDate']==='' || $dateTs>=strtotime($clTeamProgress[$id]['latestDate']))) {
+            $clTeamProgress[$id]['latestDate']=$m['date']; if($m['round']!=='') $clTeamProgress[$id]['round']=$m['round'];
+        }
+    }
+}
+foreach($clHoldTeams as $id=>$team) {
+    $progress=$clTeamProgress[$id]??null;
+    if($progress) {
+        $clHoldTeams[$id]['active']=$progress['active'];
+        $stage=$progress['round']!==''?$progress['round']:'Deltaget';
+        $clHoldTeams[$id]['progress']=$progress['active']?'Fortsat med · '.$stage:'Slået ud · '.$stage;
+    } elseif(($team['played']??0)>0) $clHoldTeams[$id]['progress']='Ligafase';
+}
+// Aktive hold først; derefter øvrige deltagere alfabetisk.
+usort($clHoldTeams,function($a,$b){
+    if(($a['active']??false)!==($b['active']??false)) return ($a['active']??false)?-1:1;
+    if(($a['countryCode']??'')==='DEN' && ($b['countryCode']??'')!=='DEN') return -1;
+    if(($b['countryCode']??'')==='DEN' && ($a['countryCode']??'')!=='DEN') return 1;
+    return strcasecmp($a['name'],$b['name']);
+});
+$clHoldError=empty($clHoldTeams);
+
+// Kampe
+$rounds=[]; $selectedRound=null; $matchesHtml=aligaFetch('https://www.a-liga.dk/kampe/');
+if ($matchesHtml!==false) {
+    $xp=aligaDom($matchesHtml); $lists=$xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' match-program-list ')]"); $rid=0;
+    foreach ($lists as $list) {
+        $current=null;
+        foreach ($list->childNodes as $node) {
+            if (!($node instanceof DOMElement)) continue;
+            if ($node->tagName==='h3') { $rid++; $label=trim($node->textContent); preg_match('/(\d+)/',$label,$num); $rounds[$rid]=['label'=>$label,'games'=>[],'hasResult'=>false]; $current=$rid; continue; }
+            if ($node->tagName!=='div' || !aligaClass($node,'match') || $current===null) continue;
+            $home=aligaText($xp,".//div[contains(@class,'team') and not(contains(@class,'away'))]/div[contains(@class,'teamname')]",$node);
+            $away=aligaText($xp,".//div[contains(@class,'team') and contains(@class,'away')]/div[contains(@class,'teamname')]",$node);
+            $score=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' score ')]",$node);
+            $date=aligaText($xp,".//div[contains(@class,'datetime')]",$node);
+            $hi=$xp->query(".//div[contains(@class,'team') and not(contains(@class,'away'))]/img",$node); $ai=$xp->query(".//div[contains(@class,'team') and contains(@class,'away')]/img",$node);
+            $hl=$hi->length?$hi->item(0)->getAttribute('src'):''; $al=$ai->length?$ai->item(0)->getAttribute('src'):'';
+            $li=$xp->query(".//div[contains(@class,'matchinfo')]/a",$node); $link=$li->length?aligaAbs($li->item(0)->getAttribute('href')):'';
+            $played=preg_match('/^\s*\d+\s*[-–]\s*\d+\s*$/u',$score)===1;
+            $rounds[$current]['games'][]=['home'=>$home,'away'=>$away,'score'=>$score,'date'=>$date,'homeLogo'=>$hl,'awayLogo'=>$al,'link'=>$link,'played'=>$played];
+            if ($played) $rounds[$current]['hasResult']=true;
+        }
+    }
+    foreach ($rounds as $id=>$round) if ($round['hasResult']) $selectedRound=$id;
+    if ($selectedRound===null && $rounds) $selectedRound=array_key_last($rounds);
+}
+
+// Stilling
+$clubs=[]; $leagueTitle='Stilling'; $standingsHtml=aligaFetch('https://www.a-liga.dk/stilling/');
+if ($standingsHtml!==false) {
+    $xp=aligaDom($standingsHtml); $title=$xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' pool-score-wrap ')]/h2");
+    if ($title->length) $leagueTitle=trim($title->item(0)->textContent);
+    $rows=$xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' league-table ')]/div[contains(concat(' ',normalize-space(@class),' '),' table-row ')]");
+    foreach ($rows as $row) {
+        $rank=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' rank ')]",$row);
+        $matches=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' matches ')]",$row);
+        $goals=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' goals ')]",$row);
+        $vtu=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' vtu ')]",$row);
+        $points=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' points ')]",$row);
+        $cell=$xp->query(".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' club ')]",$row); $name=''; $logo='';
+        if ($cell->length) { $name=trim($cell->item(0)->textContent); $img=$xp->query('.//img',$cell->item(0)); if ($img->length) { $logo=$img->item(0)->getAttribute('src'); $alt=trim($img->item(0)->getAttribute('alt')); if ($alt!=='') $name=$alt; } }
+        $a=$xp->query('preceding-sibling::a[1]',$row); $url=$a->length?aligaAbs($a->item(0)->getAttribute('href')):'';
+        if ($name!=='') $clubs[]=['rank'=>$rank,'name'=>$name,'logo'=>$logo,'matches'=>$matches,'goals'=>$goals,'vtu'=>$vtu,'points'=>$points,'url'=>$url];
+    }
+}
+// UEFA Women's Europa Cup – klubber, runder og kampe.
+$europaTeams=[]; $europaMatches=[]; $europaActiveIds=[]; $europaStatusKnown=false; $europaError=false;
+$europaTeamsUrl='https://comp.uefa.com/v2/teams?competitionId=2027&limit=50&offset=0&phase=ALL&seasonYear=2027';
+$europaDrawsUrl='https://fsp-draw-service.uefa.com/v1/draws?competitionId=2027&optionalFields=CITY%2CROUNDS&seasonYear=2027';
+$europaTeamsBody=aligaFetchUefa($europaTeamsUrl);
+$europaDrawsBody=aligaFetchUefa($europaDrawsUrl);
+$europaTeamsData=$europaTeamsBody!==false?json_decode($europaTeamsBody,true):null;
+$europaDrawsData=$europaDrawsBody!==false?json_decode($europaDrawsBody,true):null;
+if(is_array($europaTeamsData)) {
+    $teamList=$europaTeamsData['data']??$europaTeamsData['teams']??$europaTeamsData;
+    if(is_array($teamList)&&isset($teamList['teams'])&&is_array($teamList['teams'])) $teamList=$teamList['teams'];
+    if(is_array($teamList)) foreach($teamList as $t) {
+        if(!is_array($t)||empty($t['id'])) continue; $id=(string)$t['id'];
+        $europaTeams[$id]=['id'=>$id,'name'=>(string)($t['internationalName']??$t['translations']['displayName']['EN']??''),'country'=>(string)($t['translations']['countryName']['EN']??''),'countryCode'=>(string)($t['countryCode']??''),'logo'=>(string)($t['logoUrl']??$t['mediumLogoUrl']??'')];
+    }
+}
+$europaRounds=[];
+if(is_array($europaDrawsData)) {
+    $drawList=$europaDrawsData['data']??$europaDrawsData['draws']??$europaDrawsData;
+    if(is_array($drawList)) foreach($drawList as $draw) if(is_array($draw)) foreach(($draw['rounds']??[]) as $dr) {
+        if(!is_array($dr)) continue; $meta=$dr['round']??[]; if(!is_array($meta)) $meta=[];
+        $order=(int)($meta['orderInCompetition']??$dr['orderInCompetition']??0); $status=strtoupper((string)($meta['status']??''));
+        $teams=array_values(array_unique(array_map('strval',(array)($meta['teams']??[]))));
+        $from=substr((string)($meta['dateFrom']??''),0,10); $to=substr((string)($meta['dateTo']??''),0,10);
+        $name=(string)($meta['translations']['name']['EN']??$meta['metaData']['name']??'');
+        if($order>0) { $europaRounds[]=['order'=>$order,'status'=>$status,'teams'=>$teams,'from'=>$from,'to'=>$to,'name'=>$name,'groups'=>(array)($dr['result']['groups']??[])]; $europaRoundDiagnostics[]=['order'=>$order,'name'=>$name,'status'=>$status,'teamCount'=>count($teams),'from'=>$from,'to'=>$to,'teamIds'=>$teams]; }
+    }
+}
+usort($europaRounds,function($a,$b){return $a['order']<=>$b['order'];});
+// Status er udledt fra den første fremtidige runde med hold. I draws.json er status på round.status.
+foreach($europaRounds as $r) if($r['status']==='UPCOMING' && count($r['teams'])>0) { foreach($r['teams'] as $id) $europaActiveIds[$id]=true; $europaStatusKnown=true; break; }
+// Hent kampe pr. runde, men log HTTP-status, JSON-form og antal for hver forespørgsel.
+$europaMatchSeen=[];
+foreach($europaRounds as $r) {
+    if($r['from']===''||$r['to']==='') continue;
+    $url='https://match.uefa.com/v5/matches?competitionId=2027&fromDate='.rawurlencode($r['from']).'&limit=50&offset=0&order=ASC&phase=ALL&seasonYear=2027&toDate='.rawurlencode($r['to']).'&utcOffset=1';
+    $body=aligaFetchUefa($url);
+    if($body===false) continue; $data=json_decode($body,true); if(!is_array($data)) continue;
+    $ml=$data['data']??$data['matches']??$data; if(is_array($ml)&&isset($ml['matches'])&&is_array($ml['matches'])) $ml=$ml['matches']; if(!is_array($ml)) continue;
+    foreach($ml as $m) {
+        if(!is_array($m)) continue; $home=$m['homeTeam']??[]; $away=$m['awayTeam']??[]; if(!is_array($home)||!is_array($away)) continue;
+        $date=(string)($m['kickOffTime']['dateTime']??$m['kickOffTime']['date']??''); $id=(string)($m['id']??''); if($id==='') $id=implode('|',[(string)($home['id']??''),(string)($away['id']??''),$date]); if(isset($europaMatchSeen[$id])) continue; $europaMatchSeen[$id]=true;
+        $score=$m['score']['regular']??$m['score']['total']??[]; if(!is_array($score)) $score=[];
+        $europaMatches[]=['homeId'=>(string)($home['id']??''),'awayId'=>(string)($away['id']??''),'home'=>(string)($home['internationalName']??$home['translations']['displayName']['EN']??''),'away'=>(string)($away['internationalName']??$away['translations']['displayName']['EN']??''),'homeLogo'=>(string)($home['logoUrl']??$home['mediumLogoUrl']??''),'awayLogo'=>(string)($away['logoUrl']??$away['mediumLogoUrl']??''),'date'=>$date,'status'=>strtoupper((string)($m['status']??'')),'homeScore'=>$score['home']??null,'awayScore'=>$score['away']??null,'round'=>(string)($m['round']['metaData']['name']??$m['round']['translations']['name']['EN']??$r['name']),'groupId'=>(string)($m['group']['id']??$m['groupId']??''),'roundId'=>(string)($m['round']['id']??$m['roundId']??'')];
+    }
+}
+usort($europaMatches,function($a,$b){return strcmp($a['date'],$b['date']);});
+// Udled kommende modstandere fra UEFA's bracket-data. Ingen klub-ID'er,
+// navne eller kampparringer vedligeholdes manuelt.
+$europaTeamUpcoming=[];
+$europaTeamNameById=[];
+foreach($europaTeams as $id=>$team) $europaTeamNameById[(string)$id]=$team['name'];
+
+// Find vinderen af en afsluttet to-benet kamp ud fra UEFA's kampresultater.
+$europaGroupWinner=function($group) use ($europaMatches) {
+    $groupId=(string)($group['groupId']??'');
+    $ids=[]; $goals=[]; $played=0;
+    // Prefer the actual participants in UEFA's match feed. This also resolves
+    // placeholder team IDs in future-round draw slots once fixtures are published.
+    foreach($europaMatches as $match) {
+        $sameGroup=($groupId!=='' && (string)($match['groupId']??'')===$groupId);
+        if(!$sameGroup) continue;
+        $home=(string)$match['homeId']; $away=(string)$match['awayId'];
+        if($home===''||$away===''||!is_numeric($match['homeScore'])||!is_numeric($match['awayScore'])) continue;
+        if(!in_array($match['status'],['FINISHED','AWARDED'],true)) continue;
+        if(!isset($goals[$home])) $goals[$home]=0;
+        if(!isset($goals[$away])) $goals[$away]=0;
+        $goals[$home]+=(int)$match['homeScore']; $goals[$away]+=(int)$match['awayScore']; $played++;
+    }
+    // Older UEFA match responses may omit groupId; then use the actual team IDs
+    // in the draw slots (works for rounds whose slots are already populated).
+    if($played===0) {
+        foreach(($group['teamSlots']??[]) as $slot) foreach(($slot['teamIds']??[]) as $id) {
+            $id=(string)$id; if($id!=='') $ids[]=$id;
+        }
+        $ids=array_values(array_unique($ids));
+        if(count($ids)!==2) return null;
+        $goals=[$ids[0]=>0,$ids[1]=>0];
+        foreach($europaMatches as $match) {
+            $home=(string)$match['homeId']; $away=(string)$match['awayId'];
+            if(!in_array($home,$ids,true)||!in_array($away,$ids,true)) continue;
+            if(!is_numeric($match['homeScore'])||!is_numeric($match['awayScore'])) continue;
+            if(!in_array($match['status'],['FINISHED','AWARDED'],true)) continue;
+            $goals[$home]+=(int)$match['homeScore']; $goals[$away]+=(int)$match['awayScore']; $played++;
+        }
+    }
+    if($played===0 || count($goals)!==2) return null;
+    $teamIds=array_keys($goals);
+    if($goals[$teamIds[0]]===$goals[$teamIds[1]]) return null;
+    return $goals[$teamIds[0]]>$goals[$teamIds[1]]?$teamIds[0]:$teamIds[1];
+};
+
+// UEFA's draw order places the winners of each adjacent pair of ties in
+// the next round's bracket group (groups 1+2, 3+4, etc.). The same rule
+// applies from quarter-finals to semi-finals and from semi-finals to final.
+foreach($europaRounds as $roundIndex=>$round) {
+    if($round['status']!=='UPCOMING') continue;
+    $previous=$europaRounds[$roundIndex-1]??null;
+    foreach(($round['groups']??[]) as $group) {
+        $groupOrder=(int)($group['numOrder']??0);
+        $opponentId=null;
+        if($previous && $groupOrder>0) {
+            $previousGroups=array_values($previous['groups']??[]);
+            $firstIndex=($groupOrder-1)*2;
+            $winnerA=isset($previousGroups[$firstIndex])?$europaGroupWinner($previousGroups[$firstIndex]):null;
+            $winnerB=isset($previousGroups[$firstIndex+1])?$europaGroupWinner($previousGroups[$firstIndex+1]):null;
+            if($winnerA!==null && $winnerB!==null) {
+                $opponentIdByTeam=[$winnerA=>$winnerB,$winnerB=>$winnerA];
+                foreach([$winnerA,$winnerB] as $teamId) {
+                    if(!isset($europaTeamUpcoming[$teamId])) {
+                        $europaTeamUpcoming[$teamId]=[
+                            'round'=>$round['name'],'from'=>$round['from'],'to'=>$round['to'],
+                            'opponent'=>$europaTeamNameById[$opponentIdByTeam[$teamId]]??'',
+                            'opponentId'=>$opponentIdByTeam[$teamId]
+                        ];
+                    }
+                }
+            }
+        }
+    }
+    // If the previous-round winner cannot yet be established from final
+    // UEFA scores, retain the official participant list but do not guess.
+    foreach($round['teams'] as $teamId) {
+        $teamId=(string)$teamId;
+        if(!isset($europaTeamUpcoming[$teamId])) {
+            $europaTeamUpcoming[$teamId]=[
+                'round'=>$round['name'],'from'=>$round['from'],'to'=>$round['to'],
+                'opponent'=>'','opponentId'=>null
+            ];
+        }
+    }
+}
+// Dansk kluboversigt: vis seneste opnåede/næste runde ud fra UEFA's draw-data.
+$europaDanishTeams=[];
+foreach($europaTeams as $teamId=>$team) {
+    if($team['countryCode']!=='DEN') continue;
+    $lastRound=null; $nextRound=null;
+    foreach($europaRounds as $round) {
+        if(in_array((string)$teamId,$round['teams'],true)) {
+            if($round['status']==='UPCOMING') { $nextRound=$round['name']; break; }
+            $lastRound=$round['name'];
+        }
+    }
+    $active=isset($europaActiveIds[$teamId]);
+    $progress=$active ? ('Næste: '.($nextRound?:'Næste runde')) : ($lastRound ? ('Nåede: '.$lastRound) : 'Deltog');
+    $europaDanishTeams[]=$team+['progress'=>$progress,'active'=>$active];
+}
+
+// Byg et komplet, dynamisk turneringstræ ud fra UEFA's draw-grupper og kampfeed.
+// Ukendte pladser vises som vinderen af den foregående kamp – aldrig som gættede klubber.
+$europaBracket=['left'=>[],'right'=>[],'final'=>null,'roundNames'=>[]];
+$europaGroupsByRound=[];
+foreach($europaRounds as $round) {
+    // Women’s Europa Cup knockout tree: Round of 16 through the final.
+    // Earlier qualifying rounds remain available in the club/match views.
+    if(!in_array((int)($round['order']??0),[3,4,5,6],true)) continue;
+    $groups=array_values($round['groups']??[]);
+    usort($groups,function($a,$b){return (int)($a['numOrder']??0)<=>(int)($b['numOrder']??0);});
+    $europaGroupsByRound[]=['round'=>$round,'groups'=>$groups];
+}
+foreach($europaGroupsByRound as $ri=>$roundPack) {
+    $round=$roundPack['round']; $groups=$roundPack['groups'];
+    if(!$groups) continue;
+    $europaBracket['roundNames'][(string)$ri]=$round['name']?:('Runde '.($ri+1));
+    foreach($groups as $gi=>$group) {
+        $slots=array_values($group['teamSlots']??[]);
+        usort($slots,function($a,$b){return (int)($a['positionInGroup']??0)<=>(int)($b['positionInGroup']??0);});
+        $participants=[];
+        if($ri===0) {
+            foreach($slots as $slot) {
+                $id=(string)(($slot['teamIds'][0]??''));
+                $team=$europaTeams[$id]??null;
+                $participants[]=['id'=>$id,'name'=>$team['name']??'Ukendt hold','logo'=>$team['logo']??'','countryCode'=>$team['countryCode']??''];
+            }
+        } else {
+            $previous=$europaGroupsByRound[$ri-1]['groups']??[];
+            $first=($gi)*2;
+            foreach([$first,$first+1] as $prevIndex) {
+                $winner=isset($previous[$prevIndex])?$europaGroupWinner($previous[$prevIndex]):null;
+                if($winner!==null) {
+                    $team=$europaTeams[(string)$winner]??null;
+                    $participants[]=['id'=>(string)$winner,'name'=>$team['name']??'Vinder','logo'=>$team['logo']??'','countryCode'=>$team['countryCode']??''];
+                } else {
+                    $prevGroup=$previous[$prevIndex]??null;
+                    $prevOrder=(int)($prevGroup['numOrder']??($prevIndex+1));
+                    $prevRoundName=$europaGroupsByRound[$ri-1]['round']['name']??'forrige runde';
+                    $participants[]=['id'=>'','name'=>'Vinder af '.($prevRoundName?:'kamp').' '.$prevOrder,'logo'=>'','countryCode'=>''];
+                }
+            }
+        }
+        $groupId=(string)($group['groupId']??'');
+        // UEFA's match feed does not expose groupId consistently across all
+        // match phases. For groups with known draw participants, also match
+        // fixtures by the two team IDs; this is especially important for the
+        // already-played Round of 16 ties.
+        $groupTeamIds=[];
+        foreach($slots as $slot) foreach(($slot['teamIds']??[]) as $slotTeamId) {
+            $slotTeamId=(string)$slotTeamId;
+            if($slotTeamId!=='' && !preg_match('/^26142[0-9]+$/',$slotTeamId)) $groupTeamIds[]=$slotTeamId;
+        }
+        $groupTeamIds=array_values(array_unique($groupTeamIds));
+        $groupMatches=[];
+        foreach($europaMatches as $match) {
+            $sameGroup=($groupId!=='' && (string)($match['groupId']??'')===$groupId);
+            $homeId=(string)($match['homeId']??''); $awayId=(string)($match['awayId']??'');
+            $sameTeams=(count($groupTeamIds)===2 && in_array($homeId,$groupTeamIds,true) && in_array($awayId,$groupTeamIds,true));
+            if($sameGroup || $sameTeams) $groupMatches[]=$match;
+        }
+        usort($groupMatches,function($a,$b){return strcmp((string)($a['date']??''),(string)($b['date']??''));});
+        // Hvis UEFA allerede har offentliggjort de faktiske deltagere i matchfeedet,
+        // brug dem frem for draw-pladsholderne.
+        if($groupMatches) {
+            $actual=[];
+            foreach($groupMatches as $match) foreach([['id'=>$match['homeId'],'name'=>$match['home'],'logo'=>$match['homeLogo']],['id'=>$match['awayId'],'name'=>$match['away'],'logo'=>$match['awayLogo']]] as $part) {
+                if($part['id']!=='' && !isset($actual[$part['id']])) { $teamInfo=$europaTeams[(string)$part['id']]??[]; $part['countryCode']=$teamInfo['countryCode']??''; $actual[$part['id']]=$part; }
+            }
+            if(count($actual)>=2) $participants=array_values(array_slice($actual,0,2,true));
+        }
+        $node=['round'=>$round['name'],'order'=>(int)($group['numOrder']??($gi+1)),'groupId'=>$groupId,'participants'=>$participants,'matches'=>$groupMatches];
+        if($ri===count($europaGroupsByRound)-1) $europaBracket['final']=$node;
+        elseif($ri===count($europaGroupsByRound)-2) { if($gi===0) $europaBracket['left']['semi']=$node; else $europaBracket['right']['semi']=$node; }
+        elseif($ri===count($europaGroupsByRound)-3) { if($gi<2) $europaBracket['left']['quarter'][]=$node; else $europaBracket['right']['quarter'][]=$node; }
+        elseif($ri===count($europaGroupsByRound)-4) { if($gi<4) $europaBracket['left']['round16'][]=$node; else $europaBracket['right']['round16'][]=$node; }
+    }
+}
+// UEFA's draw group ordering is chronological; orient the right half toward the centre.
+$europaBracket['right']['round16']=array_reverse($europaBracket['right']['round16']??[]);
+$europaBracket['right']['quarter']=array_reverse($europaBracket['right']['quarter']??[]);
+$europaError=empty($europaTeams);
+
+
+// KvindePokalen 2026/27 – alle hold og kampe fra DBU's samlede kampprogram.
+// DR-siden er den ønskede brugerreference; DBU's offentlige kampprogram bruges
+// som struktureret kilde til kampene, da det indeholder kampnummer, runde og resultat.
+$pokalTeams=[]; $pokalMatches=[]; $pokalError=false; $pokalSourceUrl='https://www.dr.dk/sporten/resultater/fodbold/kvinder-pokalturnering';
+// DBU's aktuelle offentlige puljeside indeholder hele kampprogrammet.
+// Prøv den nye DBU-adresse først og behold de ældre adresser som fallback.
+$pokalDataUrls=[
+    'https://dbu.dk/resultater/pulje/509043/kampprogramFuld',
+    'https://www.dbu.dk/resultater/pulje/509043/kampprogramFuld',
+    'https://dbu.dk/resultater/pulje/509043',
+    'https://www.dbu.dk/resultater/pulje/509043',
+    'https://dommer.dbu.dk/resultater/pulje/509043/kampprogramFuld',
+    'https://dommer.dbu.dk/resultater/pulje/509043'
+];
+$pokalHtml=false; $pokalDataUrl='';
+foreach($pokalDataUrls as $candidateUrl) {
+    $candidateHtml=aligaFetch($candidateUrl);
+    // DBU's page can have the competition title in the document title or page body.
+    if($candidateHtml!==false && (stripos($candidateHtml,'KvindePokalen')!==false || stripos($candidateHtml,'509043')!==false)) {
+        $pokalHtml=$candidateHtml; $pokalDataUrl=$candidateUrl; break;
+    }
+}
+if($pokalHtml===false) { $pokalError=true; }
+else {
+    $pokalXp=aligaDom($pokalHtml); $currentRound='Runde'; $today=(new DateTime('today',new DateTimeZone('Europe/Copenhagen')))->format('Y-m-d');
+    $rows=$pokalXp->query('//table//tr');
+    foreach($rows as $tr) {
+        $cells=$pokalXp->query('./th|./td',$tr);
+        $vals=[]; foreach($cells as $cell) $vals[]=trim(preg_replace('/\\s+/u',' ',$cell->textContent));
+        $rowText=trim(preg_replace('/\\s+/u',' ',$tr->textContent));
+        if($rowText!=='' && preg_match('/^(Runde\\s*\\d+|1\\.?\\s*omgang|2\\.?\\s*omgang|3\\.?\\s*omgang|4\\.?\\s*omgang|Kvartfinale|Semifinale|Finale)/iu',$rowText)) {
+            $currentRound=$rowText;
+            continue;
+        }
+        if(count($vals)<5) continue;
+
+        // DBU's current responsive markup may prepend empty cells or put the match number in a link.
+        // Locate the match number, date and time instead of assuming fixed column indexes.
+        $rowHtml=''; foreach($cells as $cell) $rowHtml.=' '.$cell->C14N();
+        $matchId='';
+        foreach($vals as $v) if(preg_match('/^\\s*(\\d{5,})\\s*$/u',$v,$im)) { $matchId=$im[1]; break; }
+        if($matchId==='' && preg_match('/(?:kamp|match)[^0-9]{0,20}(\\d{5,})/iu',$rowHtml,$im)) $matchId=$im[1];
+        if($matchId==='') continue;
+
+        $dateIndex=-1; $dateText=''; $date='';
+        foreach($vals as $i=>$v) {
+            // DBU uses dates such as "ons.10-03 2027". Capture day/month/year
+            // consistently, including the weekday prefix and optional dots.
+            if(preg_match('/(?:^|[^0-9])(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})(?:\D|$)/u',$v,$dm)
+                || preg_match('/(?:^|[^0-9])(\d{1,2})[.\/-](\d{1,2})\s+(\d{4})(?:\D|$)/u',$v,$dm)) {
+                $dateIndex=$i; $dateText=$v;
+                $day=(int)$dm[1]; $month=(int)$dm[2]; $year=(int)$dm[3];
+                if(checkdate($month,$day,$year)) $date=sprintf('%04d-%02d-%02d',$year,$month,$day);
+                break;
+            }
+        }
+        if($dateIndex<0) continue;
+        $time=''; $timeIndex=-1;
+        for($i=$dateIndex+1;$i<count($vals);$i++) if(preg_match('/^\\s*(\\d{1,2}:\\d{2})\\s*$/u',$vals[$i],$tm)) { $time=$tm[1]; $timeIndex=$i; break; }
+        // Normally the home and away columns immediately follow date and time.
+        $teamCells=[];
+        for($i=$dateIndex+1;$i<count($vals);$i++) {
+            $v=trim($vals[$i]);
+            if($v==='' || preg_match('/^\\d{1,2}:\\d{2}$/u',$v)) continue;
+            if(preg_match('/^(HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?|\\d+\\s*[-–:]\\s*\\d+)$/iu',$v)) continue;
+            $teamCells[]=$v;
+        }
+        if(count($teamCells)<2) continue;
+        $home=$teamCells[0]; $away=$teamCells[1];
+        // The result is usually the final visible cell; fall back to the last score/status token in the row.
+        $result='';
+        // Kampstart (fx 15:00) må ikke læses som et resultat (15-0).
+        for($i=count($vals)-1;$i>$dateIndex;$i--) {
+            if($i===$timeIndex) continue;
+            $cand=trim($vals[$i]);
+            if(preg_match('/^\\d{1,2}:\\d{2}$/u',$cand)) continue;
+            if(preg_match('/^(\\d+\\s*[-–]\\s*\\d+|HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?)$/iu',$cand)) { $result=$cand; break; }
+        }
+        if($home===''||$away===''||strcasecmp($home,'Oversidder')===0||strcasecmp($away,'Oversidder')===0) continue;
+        $scoreHome=null; $scoreAway=null;
+        if(preg_match('/(\\d+)\\s*[-–]\\s*(\\d+)/u',$result,$sm)) { $scoreHome=(int)$sm[1]; $scoreAway=(int)$sm[2]; }
+        // Fremtidige kampe må ikke klassificeres som spillede, selv hvis kildens scorefelt er udfyldt.
+        $hasResult=($scoreHome!==null&&$scoreAway!==null)||preg_match('/^(HHT|UHT|AFB|TAB|AAB|W\\.?O\\.?)$/iu',$result);
+        $played=($date!=='' && $date<=$today && $hasResult);
+        $match=['id'=>$matchId,'date'=>$date,'dateText'=>$dateText,'time'=>$time,'home'=>$home,'away'=>$away,'homeScore'=>$scoreHome,'awayScore'=>$scoreAway,'result'=>$result,'played'=>(bool)$played,'round'=>$currentRound];
+        $pokalMatches[]=$match;
+        foreach([$home,$away] as $name) {
+            if(!isset($pokalTeams[$name])) $pokalTeams[$name]=['id'=>$name,'name'=>$name,'matches'=>0,'lastRound'=>'','active'=>false,'progress'=>'Status afventer'];
+            $pokalTeams[$name]['matches']++;
+            if($played) $pokalTeams[$name]['lastRound']=$currentRound;
+        }
+    }
+    if(!$pokalMatches) $pokalError=true;
+    foreach($pokalTeams as $name=>&$team) {
+        foreach($pokalMatches as $match) if(($match['home']===$name||$match['away']===$name)&&!$match['played']&&$match['date']!==''&&$match['date']>=$today) { $team['active']=true; break; }
+        $team['progress']=$team['active']?'Fortsat med':($team['lastRound']!==''?'Nåede: '.$team['lastRound']:'Status afventer');
+    }
+    unset($team);
+    uasort($pokalTeams,function($a,$b){ if($a['active']!==$b['active']) return $a['active']?-1:1; return strnatcasecmp($a['name'],$b['name']); });
+    usort($pokalMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],$b['date'].' '.$b['time']);});
+}
+
+
+// Holdoversigt for A-Ligaen med kampe på tværs af turneringer.
+$aligaTeamOverview=[]; $aligaTeamMatches=[];
+$overviewToday=new DateTime('today',new DateTimeZone('Europe/Copenhagen'));
+$overviewLimit=(clone $overviewToday)->modify('+3 months');
+$overviewParseDate=function($raw) use ($overviewToday) {
+    $raw=trim((string)$raw); if($raw==='') return '';
+    if(preg_match('/(?:^|[^0-9])(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})(?:\D|$)/u',$raw,$m) || preg_match('/(?:^|[^0-9])(\d{1,2})[.\/-](\d{1,2})\s+(\d{4})(?:\D|$)/u',$raw,$m)) {
+        $d=(int)$m[1];$mo=(int)$m[2];$y=(int)$m[3]; return checkdate($mo,$d,$y)?sprintf('%04d-%02d-%02d',$y,$mo,$d):'';
+    }
+    // A-Ligaens kampdato kan også stå med danske månedsnavne, fx "29. nov. 2026".
+    if(preg_match('/(?:^|[^0-9])(\d{1,2})\.?\s*(jan(?:uar)?|feb(?:ruar)?|mar(?:ts)?|apr(?:il)?|maj|jun(?:i)?|jul(?:i)?|aug(?:ust)?|sep(?:tember)?|okt(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{4})/iu',$raw,$m)) {
+        $months=['jan'=>1,'feb'=>2,'mar'=>3,'apr'=>4,'maj'=>5,'jun'=>6,'jul'=>7,'aug'=>8,'sep'=>9,'okt'=>10,'nov'=>11,'dec'=>12];
+        $mon=mb_strtolower(substr($m[2],0,3),'UTF-8');$d=(int)$m[1];$y=(int)$m[3];$mo=$months[$mon]??0;
+        return $mo&&checkdate($mo,$d,$y)?sprintf('%04d-%02d-%02d',$y,$mo,$d):'';
+    }
+    $ts=strtotime($raw); return $ts!==false?date('Y-m-d',$ts):'';
+};
+$overviewAddMatch=function($m) use (&$aligaTeamMatches,$overviewToday,$overviewLimit) {
+    if(empty($m['home'])||empty($m['away'])) return;
+    $date=substr((string)($m['date']??''),0,10);
+    if(!preg_match('/^\d{4}-\d{2}-\d{2}$/',$date)) return;
+    $today=$overviewToday->format('Y-m-d'); $limit=$overviewLimit->format('Y-m-d');
+    $hasScore=isset($m['homeScore'],$m['awayScore']) && $m['homeScore']!==null && $m['awayScore']!==null;
+    $played=in_array(strtoupper((string)($m['status']??'')),['FINISHED','AWARDED'],true) || (!empty($m['played']) && $date<=$today);
+    $aligaTeamMatches[]=[
+      'id'=>(string)($m['id']??''),'date'=>$date,'time'=>(string)($m['time']??''),
+      'home'=>(string)$m['home'],'away'=>(string)$m['away'],
+      // Kommende kampe vises aldrig med score, uanset hvad kilden indeholder.
+      'homeScore'=>$played?($m['homeScore']??null):null,'awayScore'=>$played?($m['awayScore']??null):null,
+      'played'=>$played,'competition'=>(string)($m['competition']??''),'round'=>(string)($m['round']??''),
+      'homeLogo'=>(string)($m['homeLogo']??''),'awayLogo'=>(string)($m['awayLogo']??'')
+    ];
+};
+// A-Liga-kampe
+foreach($rounds as $round) foreach($round['games'] as $g) {
+    $date=$overviewParseDate($g['date']??''); $score=(string)($g['score']??''); $sh=null;$sa=null;
+    // A-Ligaens scorefelt kan også indeholde kampstart som fx 15:00.
+    // Kun et egentligt resultat med bindestreg må blive til målscore.
+    if(preg_match('/^\s*(\d+)\s*[-–]\s*(\d+)\s*$/u',$score,$sm)) {$sh=(int)$sm[1];$sa=(int)$sm[2];}
+    $isFinished=($date!=='' && $date<=$overviewToday->format('Y-m-d') && $sh!==null && !empty($g['played']));
+    if($date!=='') $overviewAddMatch(['id'=>'liga|'.($g['home']??'').'|'.($g['away']??'').'|'.$date,'date'=>$date,'time'=>'','home'=>$g['home']??'','away'=>$g['away']??'','homeScore'=>$isFinished?$sh:null,'awayScore'=>$isFinished?$sa:null,'played'=>$isFinished,'competition'=>'A-Liga','round'=>$round['label']??'','homeLogo'=>$g['homeLogo']??'','awayLogo'=>$g['awayLogo']??'']);
+}
+// Pokal
+foreach($pokalMatches as $m) {$m['competition']='KvindePokalen';$overviewAddMatch($m);}
+// Champions League og Europa Cup
+foreach($clHoldMatches as $m) {$m['competition']="UEFA Women's Champions League";$overviewAddMatch($m);}
+foreach($europaMatches as $m) {$m['competition']="UEFA Women's Europa Cup";$overviewAddMatch($m);}
+// Teamnavne fra stillingen er den autoritative liste over A-Liga-hold.
+$overviewNorm=function($name) { $raw=trim((string)$name); $n=function_exists('mb_strtolower')?mb_strtolower($raw,'UTF-8'):strtolower($raw); $n=strtr($n,['æ'=>'ae','ø'=>'oe','å'=>'aa']); $n=preg_replace('/\b(women|women\x27s|kvinder|kvindefodbold|wfc|fc|if|bk|boldklub|fodbold)\b/u',' ',$n); return preg_replace('/[^a-z0-9]+/u','', $n); };
+foreach($clubs as $club) {
+    $name=(string)$club['name']; $key=$overviewNorm($name); if($key==='') continue;
+    $aligaTeamOverview[$key]=['id'=>$key,'name'=>$name,'logo'=>(string)($club['logo']??''),'matches'=>0,'played'=>0,'upcoming'=>0];
+}
+foreach($aligaTeamOverview as $key=>&$team) {
+    foreach($aligaTeamMatches as $m) {
+        $homeKey=$overviewNorm($m['home']);$awayKey=$overviewNorm($m['away']);
+        $isHome=($homeKey===$key || (strlen($key)>=5 && strlen($homeKey)>=5 && (strpos($homeKey,$key)!==false || strpos($key,$homeKey)!==false)));
+        $isAway=($awayKey===$key || (strlen($key)>=5 && strlen($awayKey)>=5 && (strpos($awayKey,$key)!==false || strpos($key,$awayKey)!==false)));
+        if($isHome||$isAway) { $team['matches']++; if($m['played']) $team['played']++; elseif($m['date']>=$overviewToday->format('Y-m-d') && $m['date']<=$overviewLimit->format('Y-m-d')) $team['upcoming']++; }
+    }
+}
+unset($team);
+uksort($aligaTeamOverview,function($a,$b) use ($aligaTeamOverview) {return strnatcasecmp($aligaTeamOverview[$a]['name'],$aligaTeamOverview[$b]['name']);});
+usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],$b['date'].' '.$b['time']);});
+
+?>
+<style>
+.aliga-results{width:100%;max-width:850px;margin:12px auto;font-family:Arial,sans-serif;color:#222}.aliga-nav{display:flex;gap:5px;align-items:center;flex-wrap:wrap;border-bottom:2px solid #e5e5e5;margin-bottom:14px}.aliga-nav button{border:0;background:#f1f1f1;color:#555;padding:10px 22px;font-size:15px;font-weight:600;cursor:pointer;border-radius:6px 6px 0 0}.aliga-nav button.active{background:#222;color:#fff}.aliga-nav button.aliga-refresh{margin-left:auto;border:1px solid #ddd;background:#fff;border-radius:6px;padding:8px 12px;font-size:13px;white-space:nowrap}.aliga-nav button.aliga-refresh:hover{background:#f7f7f7}.aliga-view{display:none}.aliga-view.active{display:block}.aliga-results-header{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:12px}.aliga-results-header h2{font-size:21px;margin:0}.aliga-round-controls{display:flex;align-items:center;gap:5px}.aliga-round-arrow{width:36px;height:36px;display:flex;align-items:center;justify-content:center;border:1px solid #ddd;border-radius:6px;background:#fff;color:#333;font-size:25px;line-height:1;cursor:pointer;padding:0}.aliga-round-arrow:hover{background:#f1f1f1}.aliga-round-arrow:disabled{opacity:.35;cursor:default}.aliga-round-select{min-width:160px;padding:8px 12px;border:1px solid #ddd;border-radius:6px;font-size:14px;background:#fff;cursor:pointer}.aliga-match{background:#fff;border:1px solid #e5e5e5;border-radius:6px;margin-bottom:5px;padding:7px 12px}.aliga-match-teams{display:grid;grid-template-columns:minmax(0,1fr) 65px minmax(0,1fr);align-items:center;gap:8px}.aliga-team{display:flex;align-items:center;gap:7px;min-width:0;font-size:13px;font-weight:600}.aliga-team.away{justify-content:flex-end;text-align:right}.aliga-team img{width:26px!important;height:26px!important;max-width:26px!important;max-height:26px!important;min-width:26px;object-fit:contain}.aliga-score{font-size:19px;font-weight:bold;text-align:center;white-space:nowrap;color:#111}.aliga-score.upcoming{font-size:13px;color:#888}.aliga-match-date{text-align:center;color:#888;font-size:10px;margin-top:3px}.aliga-match-link{display:none}.aliga-no-matches,.aliga-no-data{padding:12px;text-align:center;color:#777}.aliga-standings{width:100%;overflow-x:auto}.aliga-standings h2{font-size:19px;margin:0 0 10px}.aliga-table{width:100%;border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;background:#fff}.aliga-table th{background:#f1f1f1;color:#555;font-size:11px;font-weight:700;text-align:center;padding:9px 6px;white-space:nowrap}.aliga-table th.club-heading{text-align:left}.aliga-table td{border-bottom:1px solid #e8e8e8;padding:8px 6px;text-align:center;white-space:nowrap}.aliga-table tr:nth-child(even) td{background:#fafafa}.aliga-table td.rank{width:30px;font-weight:700;color:#555}.aliga-table td.club{text-align:left;font-weight:600;min-width:150px}.aliga-table td.club img{width:25px;height:25px;object-fit:contain;vertical-align:middle;margin-right:7px}.aliga-table td.points{font-weight:700}.aliga-table a{color:inherit;text-decoration:none}.aliga-table a:hover{text-decoration:underline}.aliga-links{display:flex;flex-direction:column;gap:10px}.aliga-links a{display:block;padding:13px 15px;border:1px solid #e5e5e5;border-radius:6px;background:#fff;color:#222;text-decoration:none;font-weight:600}.aliga-links a:hover{background:#f7f7f7;text-decoration:underline}
+
+.aliga-all-live-filters{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}.aliga-all-live-filters input,.aliga-all-live-filters select{min-height:34px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;padding:6px 9px;color:#24364b;font-size:12px}.aliga-all-live-filters input{flex:1;min-width:190px}.aliga-all-live-count{font-size:11px;color:#64748b;white-space:nowrap}
+.aliga-live-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:8px 0 12px}.aliga-live-all-toggle{border:1px solid #cbd5e1;background:#f8fafc;color:#24364b;border-radius:6px;padding:8px 12px;font-size:12px;font-weight:700;cursor:pointer}.aliga-live-all-toggle:hover{background:#eef3f8}.aliga-live-refresh-note{font-size:11px;color:#8792a0}.aliga-all-live-scores{margin:0 0 14px;padding:12px;background:#f7f9fc;border:1px solid #dce4ed;border-radius:8px}.aliga-all-live-scores[hidden]{display:none}.aliga-all-live-heading{font-size:12px;color:#526174;margin-bottom:9px}.aliga-all-live-table-wrap{overflow-x:auto}.aliga-all-live-table{width:100%;border-collapse:collapse;font-size:11px;white-space:nowrap}.aliga-all-live-table th,.aliga-all-live-table td{padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:left}.aliga-all-live-table th{background:#edf2f7;color:#435269}.aliga-all-live-table .aliga-id-cell{font-family:monospace;font-weight:700;color:#173b63}.aliga-live-list{display:flex;flex-direction:column;gap:6px}.aliga-live-match{background:#fff;border:1px solid #e5e5e5;border-radius:6px;padding:10px 12px}.aliga-live-top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:7px;color:#888;font-size:11px}.aliga-live-state{font-weight:700}.aliga-live-state.live{color:#d12b2b}.aliga-live-state.finished{color:#666}.aliga-live-teams{display:grid;grid-template-columns:minmax(0,1fr) 62px minmax(0,1fr);align-items:center;gap:8px}.aliga-live-team{font-size:13px;font-weight:600;min-width:0}.aliga-live-team.away{text-align:right}.aliga-live-score{text-align:center;font-size:20px;font-weight:700;white-space:nowrap}.aliga-live-score.live{background:#238b45;color:#fff;border-radius:5px;padding:3px 7px}.aliga-live-score.upcoming{font-size:13px;color:#888}.aliga-live-link{display:block;margin-top:6px;text-align:right;font-size:11px;color:#777;text-decoration:none}.aliga-live-link:hover{text-decoration:underline}
+.aliga-uefa-denmark{border:2px solid #c8102e;background:#fff;border-radius:8px;padding:14px 16px;margin:0 0 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}.aliga-uefa-denmark-label{font-size:12px;color:#777;text-transform:uppercase;font-weight:700;letter-spacing:.04em}.aliga-uefa-denmark-name{font-size:20px;font-weight:700;margin-top:3px}.aliga-uefa-denmark-rank{font-size:27px;font-weight:800;color:#c8102e;white-space:nowrap}.aliga-uefa-denmark-points{font-size:12px;color:#666;text-align:right}.aliga-uefa-table-wrap{width:100%;overflow-x:auto}.aliga-uefa-table{width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap}.aliga-uefa-table th{background:#f1f1f1;color:#555;padding:9px 7px;text-align:right;font-size:11px}.aliga-uefa-table th:nth-child(2),.aliga-uefa-table td:nth-child(2){text-align:left}.aliga-uefa-table td{padding:8px 7px;border-bottom:1px solid #e8e8e8;text-align:right}.aliga-uefa-table tr:nth-child(even) td{background:#fafafa}.aliga-uefa-table tr.denmark td{background:#fbeaec;font-weight:700}.aliga-uefa-table td:first-child{font-weight:700;color:#666}
+@media(max-width:500px){.aliga-nav button{flex:1;padding:10px 12px}.aliga-results-header h2{font-size:18px}.aliga-round-select{min-width:120px;font-size:12px;max-width:calc(100vw - 120px)}.aliga-round-arrow{width:32px;height:34px;font-size:23px}.aliga-match{padding:7px 5px}.aliga-match-teams{grid-template-columns:minmax(0,1fr) 48px minmax(0,1fr);gap:4px}.aliga-team{font-size:11px;gap:4px}.aliga-team img{width:22px!important;height:22px!important;min-width:22px}.aliga-score{font-size:17px}.aliga-table{font-size:11px}.aliga-table th{font-size:10px;padding:8px 4px}.aliga-table td{padding:7px 4px}.aliga-table td.club{min-width:125px}.aliga-table td.club img{width:21px;height:21px;margin-right:4px}}
+/* Visuel opgradering – moderne kvindefodbold/stadion-tema */
+.aliga-results{position:relative;isolation:isolate;max-width:1120px;margin:22px auto;padding:18px;border-radius:20px;overflow:hidden;background:linear-gradient(135deg,#071629 0%,#102b43 54%,#241b3b 100%);box-shadow:0 18px 55px rgba(5,16,32,.22);color:#172338}
+.aliga-results:before{content:"";position:absolute;z-index:-1;inset:0;pointer-events:none;opacity:.23;background:radial-gradient(circle at 88% 8%,rgba(255,255,255,.28) 0 1px,transparent 2px),radial-gradient(circle at 88% 8%,transparent 0 88px,rgba(255,255,255,.28) 89px 90px,transparent 91px),linear-gradient(90deg,transparent 49.8%,rgba(255,255,255,.14) 50%,transparent 50.2%);background-size:18px 18px,auto,auto}
+.aliga-hero{position:relative;display:flex;align-items:center;justify-content:space-between;gap:20px;min-height:112px;margin:0 0 16px;padding:23px 26px;border:1px solid rgba(255,255,255,.15);border-radius:15px;overflow:hidden;background:linear-gradient(105deg,rgba(8,23,41,.96),rgba(23,48,73,.88) 60%,rgba(111,38,75,.82));color:#fff}
+.aliga-hero:after{content:"";position:absolute;right:38px;top:-58px;width:205px;height:205px;border:2px solid rgba(255,255,255,.13);border-radius:50%;background:radial-gradient(circle at 50% 50%,transparent 0 35%,rgba(255,255,255,.06) 36% 37%,transparent 38%);box-shadow:0 0 0 18px rgba(255,255,255,.025),0 0 0 38px rgba(255,255,255,.02)}
+.aliga-hero-kicker{font-size:10px;font-weight:800;letter-spacing:.2em;text-transform:uppercase;color:#ff9bb2;margin-bottom:7px}
+.aliga-hero h1{margin:0;font-size:clamp(23px,3vw,34px);line-height:1.08;letter-spacing:-.035em;color:#fff}
+.aliga-hero p{margin:8px 0 0;color:rgba(255,255,255,.72);font-size:12px;letter-spacing:.02em}
+.aliga-hero-mark{position:relative;z-index:1;flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border:1px solid rgba(255,255,255,.3);border-radius:50%;background:rgba(255,255,255,.08);font-size:29px;box-shadow:0 8px 24px rgba(0,0,0,.15)}
+.aliga-nav{position:relative;display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0 0 16px;padding:8px;border:1px solid rgba(255,255,255,.13);border-radius:13px;background:rgba(3,15,29,.55);backdrop-filter:blur(8px)}
+.aliga-nav button{flex:0 0 auto;border:1px solid transparent;background:transparent;color:rgba(255,255,255,.78);padding:10px 15px;font-size:13px;font-weight:700;letter-spacing:.01em;cursor:pointer;border-radius:8px;transition:background .18s ease,color .18s ease,transform .18s ease}
+.aliga-nav button:hover{background:rgba(255,255,255,.11);color:#fff;transform:translateY(-1px)}
+.aliga-nav button.active{background:linear-gradient(135deg,#ef557b,#c82f62);color:#fff;box-shadow:0 5px 15px rgba(200,47,98,.28)}
+.aliga-nav button.aliga-refresh{margin-left:auto;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:#fff;border-radius:8px;padding:9px 13px}
+.aliga-nav button.aliga-refresh:hover{background:rgba(255,255,255,.17)}
+.aliga-view{padding:20px;border:1px solid #e7ebf1;border-radius:14px;background:#fff;box-shadow:0 8px 24px rgba(2,13,28,.12)}
+.aliga-results-header h2,.aliga-standings h2{color:#10243a;font-size:22px;letter-spacing:-.025em}
+.aliga-round-select,.aliga-round-arrow{border:1px solid #dce3eb;border-radius:8px;background:#fff;color:#1c3047;box-shadow:0 2px 5px rgba(15,35,60,.04)}
+.aliga-round-arrow:hover{background:#f3f6fa;border-color:#bdc9d7}
+.aliga-match,.aliga-live-match{border:1px solid #e6ebf1;border-radius:10px;padding:11px 14px;margin-bottom:7px;box-shadow:0 2px 8px rgba(18,40,66,.035);transition:box-shadow .18s ease,transform .18s ease}
+.aliga-match:hover,.aliga-live-match:hover{box-shadow:0 7px 18px rgba(18,40,66,.09);transform:translateY(-1px)}
+.aliga-score{color:#142b43}.aliga-score.upcoming{color:#8190a2}.aliga-live-state.live{color:#d52e61}.aliga-live-score.live{background:#d52e61}
+.aliga-table,.aliga-uefa-table{border-radius:9px;overflow:hidden}.aliga-table th,.aliga-uefa-table th{background:#102a43;color:#fff;font-size:10px;letter-spacing:.07em;text-transform:uppercase;padding:12px 8px}.aliga-table td,.aliga-uefa-table td{padding:10px 8px;border-bottom:1px solid #edf0f4}.aliga-table tr:nth-child(even) td,.aliga-uefa-table tr:nth-child(even) td{background:#f7f9fc}.aliga-table tbody tr:hover td,.aliga-uefa-table tbody tr:hover td{background:#eef3f8}.aliga-uefa-table tr.denmark td{background:#fff0f3;color:#76223d;font-weight:700;border-bottom-color:#f5d7df}.aliga-uefa-denmark{border:1px solid #f2b7c6;border-left:5px solid #d83c68;background:linear-gradient(110deg,#fff5f7,#fff 75%);border-radius:10px;box-shadow:0 4px 12px rgba(120,28,61,.06)}.aliga-uefa-denmark-label{color:#a43b5c}.aliga-uefa-denmark-rank{color:#c82f62}
+.aliga-links a{position:relative;padding:15px 48px 15px 17px;border:1px solid #e5eaf0;border-radius:10px;background:linear-gradient(100deg,#fff,#f8fafc);color:#17314b;box-shadow:0 2px 8px rgba(20,43,68,.04);transition:all .18s ease}.aliga-links a:after{content:"↗";position:absolute;right:17px;top:50%;transform:translateY(-50%);font-size:18px;color:#d23c68}.aliga-links a:hover{background:#fff1f5;border-color:#efb5c5;text-decoration:none;transform:translateX(3px)}
+.aliga-no-data,.aliga-no-matches{border:1px dashed #d9e1ea;border-radius:9px;background:#f8fafc;color:#66768a;padding:18px}
+@media(max-width:650px){.aliga-results{margin:8px auto;padding:9px;border-radius:13px}.aliga-hero{min-height:92px;padding:17px;border-radius:11px}.aliga-hero-mark{width:48px;height:48px;font-size:23px}.aliga-nav{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding:6px}.aliga-nav button{padding:9px 12px;font-size:12px}.aliga-nav button.aliga-refresh{margin-left:0}.aliga-view{padding:13px;border-radius:11px}.aliga-results-header{align-items:flex-start;flex-wrap:wrap}.aliga-uefa-table,.aliga-table{font-size:11px}}
+
+.aliga-europa-danish{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin:0 0 14px}.aliga-europa-danish-card{display:flex;align-items:center;gap:9px;width:100%;min-width:0;text-align:left;border:1px solid #ead6dc;border-radius:9px;background:#fff7f8;padding:9px;cursor:pointer;color:#24364b}.aliga-europa-danish-card:hover{background:#fcecef;border-color:#d9aab7}.aliga-europa-danish-card img{width:32px;height:32px;object-fit:contain;flex:0 0 32px}.aliga-europa-danish-info{min-width:0;flex:1}.aliga-europa-danish-info strong{display:block;font-size:12px}.aliga-europa-danish-info small{display:block;color:#687789;font-size:10px;margin-top:3px}.aliga-europa-layout{display:grid;grid-template-columns:minmax(230px,0.85fr) minmax(0,1.5fr);gap:14px;align-items:start}.aliga-europa-clubs,.aliga-europa-detail{background:#fff;border:1px solid #e5eaf0;border-radius:11px;padding:12px;min-width:0}.aliga-europa-clubs{max-height:620px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.aliga-europa-clubs::-webkit-scrollbar{width:9px}.aliga-europa-clubs::-webkit-scrollbar-thumb{background:#c5ced8;border-radius:8px;border:2px solid #fff}.aliga-europa-clubs::-webkit-scrollbar-track{background:#f3f5f7;border-radius:8px}.aliga-europa-section-title{font-size:13px;font-weight:800;color:#17314b;padding:3px 5px 10px}.aliga-europa-club{display:flex;align-items:center;gap:9px;width:100%;text-align:left;border:1px solid transparent;border-bottom-color:#edf0f4;background:#fff;padding:8px 6px;cursor:pointer;border-radius:7px;color:#24364b}.aliga-europa-club:hover,.aliga-europa-club.selected{background:#f1f6fb;border-color:#cbd9e8}.aliga-europa-club.denmark{background:#fff5f7}.aliga-europa-club img{width:29px;height:29px;object-fit:contain;flex:0 0 29px}.aliga-europa-club-name{font-size:12px;font-weight:700;flex:1;min-width:0}.aliga-europa-club-name small{display:block;font-size:10px;font-weight:400;color:#7b8794;margin-top:2px}.aliga-europa-status{font-size:9px;font-weight:700;white-space:nowrap;padding:4px 6px;border-radius:20px}.aliga-europa-status.active{background:#e5f5ec;color:#187044}.aliga-europa-status.out{background:#f1f3f5;color:#78828d}.aliga-europa-detail h3{font-size:18px;color:#17314b;margin:3px 0 4px}.aliga-europa-detail-sub{font-size:11px;color:#758397;margin-bottom:14px}.aliga-europa-match{display:grid;grid-template-columns:75px minmax(0,1fr) 55px;gap:8px;align-items:center;padding:10px 3px;border-bottom:1px solid #edf0f4}.aliga-europa-match-date{font-size:10px;color:#778397}.aliga-europa-match-teams{font-size:12px;font-weight:600}.aliga-europa-match-score{text-align:right;font-size:14px;font-weight:800;color:#17314b}.aliga-europa-round{font-size:10px;color:#8a96a5;margin-top:2px}.aliga-europa-group-title{font-size:12px;font-weight:800;color:#d23c68;margin:15px 0 3px}.aliga-europa-empty{font-size:12px;color:#7b8794;padding:10px 2px}@media(max-width:650px){.aliga-europa-layout{grid-template-columns:1fr}.aliga-europa-clubs{max-height:390px;overflow-y:auto}.aliga-europa-match{grid-template-columns:62px minmax(0,1fr) 45px;gap:5px}}
+
+
+.aliga-bracket-note{font-size:11px;color:#748196;margin:-5px 0 12px}.aliga-bracket-scroll{overflow-x:auto;padding:5px 2px 14px}.aliga-bracket{display:grid;grid-template-columns:minmax(150px,1fr) minmax(150px,1fr) minmax(150px,.9fr) minmax(180px,1.15fr) minmax(150px,.9fr) minmax(150px,1fr) minmax(150px,1fr);gap:9px;align-items:stretch;min-width:1050px;min-height:680px}.aliga-bracket-column,.aliga-bracket-final{display:flex;flex-direction:column;min-width:0}.aliga-bracket-column-title{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:#d34b70;text-align:center;margin:0 0 8px;white-space:nowrap}.aliga-bracket-column-list{display:flex;flex:1;flex-direction:column;justify-content:space-around;gap:10px}.aliga-bracket-card{background:#fff;border:1px solid #dfe6ee;border-radius:8px;padding:8px 7px;box-shadow:0 2px 7px rgba(12,31,51,.05);min-width:0}.aliga-bracket-card.empty{border-style:dashed;color:#8895a5}.aliga-bracket-round{font-size:9px;color:#8290a0;margin-bottom:6px;font-weight:700}.aliga-bracket-team{display:flex;align-items:center;gap:5px;min-height:24px;font-size:10px;font-weight:700;color:#23374c;line-height:1.2;overflow-wrap:anywhere}.aliga-bracket-team.danish{background:#fff0f3;border:1px solid #efc3ce;border-radius:5px;padding:3px 4px;color:#9f2347}.aliga-bracket-team img{width:17px;height:17px;object-fit:contain;flex:0 0 17px}.aliga-bracket-placeholder{width:17px;flex:0 0 17px;text-align:center;color:#a2adba}.aliga-bracket-legs{border-top:1px solid #edf0f4;margin-top:5px;padding-top:4px}.aliga-bracket-leg{display:flex;justify-content:space-between;gap:4px;font-size:9px;color:#7c8998;padding:2px 0}.aliga-bracket-leg b{color:#263b51;white-space:nowrap}.aliga-bracket-leg.pending{display:block;font-style:italic}.aliga-bracket-final{justify-content:center}.aliga-bracket-final>.aliga-bracket-column-title{margin-bottom:12px}.aliga-bracket-final .aliga-bracket-card{border:2px solid #d34b70;background:linear-gradient(145deg,#fff,#fff7f9);box-shadow:0 8px 24px rgba(135,36,70,.12);padding:13px 10px}.aliga-bracket-final .aliga-bracket-team{font-size:12px;min-height:31px}.aliga-bracket-final .aliga-bracket-team img{width:21px;height:21px;flex-basis:21px}.aliga-bracket-final .aliga-bracket-round{font-size:10px;color:#c33b65}
+@media(max-width:650px){.aliga-bracket{min-height:600px;gap:7px;min-width:1020px}.aliga-bracket-card{padding:7px 5px}.aliga-bracket-team{font-size:9px}}
+
+.aliga-team-filter{display:block;width:100%;box-sizing:border-box;margin:0 0 5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;color:#24364b;background:#fff}.aliga-team-filter:focus{outline:2px solid #cbd9e8;outline-offset:1px}.aliga-team-filter-count{font-size:10px;color:#8792a0;margin:0 2px 5px}.aliga-team-filter-empty{font-size:11px;color:#7b8794;padding:10px 4px}
+.aliga-live-admin{margin:12px 0;padding:12px;background:#f7f9fc;border:1px solid #e0e6ee;border-radius:9px}.aliga-live-admin h3{margin:4px 0 8px;font-size:13px}.aliga-live-admin p{font-size:11px;color:#687789;margin:10px 0 0}.aliga-id-edit{width:75px;max-width:100%;box-sizing:border-box;padding:5px;border:1px solid #ccd5df;border-radius:4px;font-size:11px}.aliga-name-edit{width:145px}.aliga-live-admin button,.aliga-id-add{border:0;border-radius:5px;padding:5px 7px;margin:2px;background:#e8eef6;color:#234365;cursor:pointer;font-size:10px}.aliga-live-admin button[value="delete"]{background:#f8e9e9;color:#9b3030}.aliga-id-add{padding:3px 5px;text-decoration:underline}</style>
+<div class="aliga-results">
+ <div class="aliga-hero"><div><div class="aliga-hero-kicker">A-Liga · UEFA · Kvindefodbold</div><h1>Dansk kvindefodbold</h1><p>Resultater, stillinger og europæiske ranglister samlet ét sted</p></div><div class="aliga-hero-mark" aria-hidden="true">⚽</div></div>
+ <div class="aliga-nav"><button type="button" class="active" id="aligaTabMatches" onclick="showAligaView('matches')">Kampe</button><button type="button" id="aligaTabLive" onclick="showAligaView('live')">Livescore</button><button type="button" id="aligaTabStandings" onclick="showAligaView('standings')">Stilling</button><button type="button" id="aligaTabHold" onclick="showAligaView('hold')">Hold</button><button type="button" id="aligaTabCl" onclick="showAligaView('cl')">CL Grundspil</button><button type="button" id="aligaTabClTeams" onclick="showAligaView('clTeams')">CL Hold</button><button type="button" id="aligaTabPokal" onclick="showAligaView('pokal')">Pokal</button><button type="button" id="aligaTabBracket" onclick="showAligaView('bracket')">EL Kampe</button><button type="button" id="aligaTabEuropa" onclick="showAligaView('europa')">EL Hold</button><button type="button" id="aligaTabUefa" onclick="showAligaView('uefa')">UEFA ranking lande</button><button type="button" id="aligaTabUefaClubs" onclick="showAligaView('uefaClubs')">UEFA ranking klubber</button><button type="button" id="aligaTabLinks" onclick="showAligaView('links')">Links</button><button type="button" class="aliga-refresh" onclick="refreshAligaPage()" title="Hent de nyeste data">↻ Opdater</button></div>
+ <div class="aliga-view active" id="aligaViewMatches">
+  <div class="aliga-results-header"><h2>Kampresultater</h2>
+  <?php if ($rounds): ?>
+  <div class="aliga-round-controls">
+   <button type="button" class="aliga-round-arrow" onclick="changeAligaRound(-1)" aria-label="Forrige spillerunde" title="Forrige spillerunde">&#8249;</button>
+   <select class="aliga-round-select" id="aligaRoundSelect" onchange="showAligaRound(this.value)">
+    <?php foreach($rounds as $id=>$round): ?><option value="<?= (int)$id ?>" <?= $id==$selectedRound?'selected':'' ?>><?= htmlspecialchars($round['label'],ENT_QUOTES,'UTF-8') ?><?= $round['hasResult']?' ✓':'' ?></option><?php endforeach; ?>
+   </select>
+   <button type="button" class="aliga-round-arrow" onclick="changeAligaRound(1)" aria-label="Næste spillerunde" title="Næste spillerunde">&#8250;</button>
+  </div>
+  <?php endif; ?></div>
+  <?php if ($matchesHtml===false): ?><div class="aliga-no-data">Kunne ikke hente kampresultater fra A-Ligaens hjemmeside.</div><?php elseif (!$rounds): ?><div class="aliga-no-data">Der blev ikke fundet nogen kampe.</div><?php else: foreach($rounds as $id=>$round): ?>
+  <div class="aliga-round" id="aliga-round-<?= (int)$id ?>" style="<?= $id==$selectedRound?'':'display:none;' ?>"><?php if (!$round['games']): ?><div class="aliga-no-matches">Ingen kampe i denne spillerunde.</div><?php else: foreach($round['games'] as $game): ?>
+   <div class="aliga-match"><div class="aliga-match-teams"><div class="aliga-team"><?php if($game['homeLogo']): ?><img src="<?= htmlspecialchars($game['homeLogo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span><?= htmlspecialchars($game['home'],ENT_QUOTES,'UTF-8') ?></span></div><div class="aliga-score <?= !$game['played']?'upcoming':'' ?>"><?= $game['played']?htmlspecialchars($game['score'],ENT_QUOTES,'UTF-8'):'VS' ?></div><div class="aliga-team away"><span><?= htmlspecialchars($game['away'],ENT_QUOTES,'UTF-8') ?></span><?php if($game['awayLogo']): ?><img src="<?= htmlspecialchars($game['awayLogo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?></div></div><div class="aliga-match-date"><?= htmlspecialchars($game['date'],ENT_QUOTES,'UTF-8') ?></div><?php if($game['link']): ?><a class="aliga-match-link" href="<?= htmlspecialchars($game['link'],ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">Se kampinfo</a><?php endif; ?></div>
+  <?php endforeach; endif; ?></div><?php endforeach; endif; ?>
+ </div>
+ <div class="aliga-view" id="aligaViewLive">
+  <div class="aliga-results-header"><h2>Livescore</h2><span style="font-size:11px;color:#888"><?= htmlspecialchars($boldDisplayDate,ENT_QUOTES,'UTF-8') ?> · opdateres automatisk hvert minut</span></div>
+  <div class="aliga-live-admin"><details class="aliga-live-admin-details"><summary>Administrér gemte turneringer og ID'er (<?= count($liveIds) ?>)</summary>
+  <?php if($liveIdsError!==''): ?><div class="aliga-no-data">Database: <?= htmlspecialchars($liveIdsError,ENT_QUOTES,'UTF-8') ?></div><?php else: ?>
+  <div class="aliga-all-live-table-wrap"><table class="aliga-all-live-table"><thead><tr><th>ID</th><th>TurneringsID</th><th>GruppeID</th><th>StageID</th><th>Turnering</th><th>Beskrivelse</th><th>Handling</th></tr></thead><tbody>
+  <?php foreach($liveIds as $saved): ?><tr><td><?= (int)$saved['ID'] ?><form id="editLive<?= (int)$saved['ID'] ?>" method="post"><input type="hidden" name="ID" value="<?= (int)$saved['ID'] ?>"></form></td><td><input form="editLive<?= (int)$saved['ID'] ?>" class="aliga-id-edit" type="number" min="-1" name="TurneringsID" value="<?= (int)$saved['TurneringsID'] ?>" required></td><td><input form="editLive<?= (int)$saved['ID'] ?>" class="aliga-id-edit" type="number" min="-1" name="GruppeID" value="<?= (int)$saved['GruppeID'] ?>"></td><td><input form="editLive<?= (int)$saved['ID'] ?>" class="aliga-id-edit" type="number" min="-1" name="StageID" value="<?= (int)$saved['StageID'] ?>"></td><td><input form="editLive<?= (int)$saved['ID'] ?>" class="aliga-id-edit aliga-name-edit" name="Turnering" value="<?= htmlspecialchars($saved['Turnering'],ENT_QUOTES,'UTF-8') ?>"></td><td><input form="editLive<?= (int)$saved['ID'] ?>" class="aliga-id-edit aliga-name-edit" name="Beskrivelse" value="<?= htmlspecialchars($saved['Beskrivelse']??'',ENT_QUOTES,'UTF-8') ?>" placeholder="Beskrivende tekst"></td><td><button form="editLive<?= (int)$saved['ID'] ?>" name="live_ids_action" value="update">Gem</button> <button form="editLive<?= (int)$saved['ID'] ?>" name="live_ids_action" value="delete" onclick="return confirm('Vil du slette denne række?')">Slet</button></td></tr><?php endforeach; ?>
+  <tr><td>Ny</td><td><input form="addManualLiveId" class="aliga-id-edit" type="number" name="TurneringsID" value="-1" min="-1"></td><td><input form="addManualLiveId" class="aliga-id-edit" type="number" name="GruppeID" value="-1" min="-1"></td><td><input form="addManualLiveId" class="aliga-id-edit" type="number" name="StageID" value="-1" min="-1"></td><td><input form="addManualLiveId" class="aliga-id-edit aliga-name-edit" name="Turnering" value=""></td><td><input form="addManualLiveId" class="aliga-id-edit aliga-name-edit" name="Beskrivelse" value="" placeholder="Beskrivende tekst"></td><td><form method="post" id="addManualLiveId"><input type="hidden" name="live_ids_action" value="add"><button type="submit">Tilføj</button></form></td></tr>
+  </tbody></table></div><?php endif; ?>
+  <p>Du kan tilføje rækker manuelt her eller åbne listen med alle kampe nedenfor og klikke på et ID eller turneringsnavnet.</p></details></div>
+  <div class="aliga-live-tools"><button type="button" class="aliga-live-all-toggle" onclick="toggleAllLiveScores()">Vis samtlige kampe og ID'er (i dag) · <?= count($allLiveMatches) ?></button><span class="aliga-live-refresh-note">Sidst hentet: <?= htmlspecialchars($boldNow->format('H:i:s'),ENT_QUOTES,'UTF-8') ?></span></div>
+  <div id="aligaAllLiveScores" class="aliga-all-live-scores" hidden>
+   <div class="aliga-all-live-heading">Alle kampe fra Bold.dk's kampfeed for <?= htmlspecialchars($boldDisplayDate,ENT_QUOTES,'UTF-8') ?>. Brug turnerings-ID'et – og gruppe-ID'et, hvis det er udfyldt – til at fortælle hvilke kampe der skal med på Livescore.</div>
+   <?php if(!$allLiveMatches): ?><div class="aliga-no-data">Ingen kampe returneret fra kampfeedet.</div><?php else: ?>
+   <div class="aliga-all-live-filters">
+    <input type="search" id="aligaAllLiveSearch" placeholder="Søg på hold, turnering eller ID…" oninput="filterAllLiveScores()" aria-label="Søg i alle kampe">
+    <select id="aligaAllLiveTournament" onchange="filterAllLiveScores()" aria-label="Filtrer på turnering"><option value="">Alle turneringer</option><?php $liveTournamentOptions=[]; foreach($allLiveMatches as $filterGame){$filterName=$filterGame['tournament']?:'Ukendt turnering';$filterId=$filterGame['tournamentId'];$filterKey=$filterId!==''?$filterId:$filterName;$liveTournamentOptions[$filterKey]=$filterName.($filterId!==''?' ('.$filterId.')':'');} asort($liveTournamentOptions,SORT_NATURAL|SORT_FLAG_CASE); foreach($liveTournamentOptions as $filterKey=>$filterLabel): ?><option value="<?= htmlspecialchars((string)$filterKey,ENT_QUOTES,'UTF-8') ?>"><?= htmlspecialchars($filterLabel,ENT_QUOTES,'UTF-8') ?></option><?php endforeach; ?></select>
+    <select id="aligaAllLiveStatus" onchange="filterAllLiveScores()" aria-label="Filtrer på kampstatus"><option value="">Alle kampstatusser</option><option value="live">I gang</option><option value="upcoming">Kommende</option><option value="finished">Færdige</option></select>
+    <span id="aligaAllLiveCount" class="aliga-all-live-count"><?= count($allLiveMatches) ?> kampe</span>
+   </div>
+   <div class="aliga-all-live-table-wrap"><table class="aliga-all-live-table"><thead><tr><th>Kamp</th><th>Stilling</th><th>Turnering</th><th>Turnerings-ID</th><th>Gruppe</th><th>Gruppe-ID</th><th>Stage-ID</th><th>Kamp-ID</th></tr></thead><tbody id="aligaAllLiveRows">
+   <?php foreach($allLiveMatches as $allGame): $allStatus=$allGame['status']==='inprogress'?'live':($allGame['status']==='finished'?'finished':'upcoming'); $allTournamentKey=$allGame['tournamentId']!==''?$allGame['tournamentId']:($allGame['tournament']?:'Ukendt turnering'); ?><tr data-status="<?= $allStatus ?>" data-tournament="<?= htmlspecialchars($allTournamentKey,ENT_QUOTES,'UTF-8') ?>"><td><?= htmlspecialchars($allGame['home'].' – '.$allGame['away'],ENT_QUOTES,'UTF-8') ?></td><td><?= ($allGame['homeScore']!==null&&$allGame['awayScore']!==null)?(int)$allGame['homeScore'].' - '.(int)$allGame['awayScore']:htmlspecialchars($allGame['status']?:'–',ENT_QUOTES,'UTF-8') ?></td><td><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'Turnering')"><?= htmlspecialchars($allGame['tournament']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'TurneringsID')"><?= htmlspecialchars($allGame['tournamentId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td><?= htmlspecialchars($allGame['group']?:$allGame['stage']?:$allGame['round']?:'–',ENT_QUOTES,'UTF-8') ?></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'GruppeID')"><?= htmlspecialchars($allGame['groupId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'StageID')"><?= htmlspecialchars($allGame['stageId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><?= htmlspecialchars($allGame['matchId']?:'–',ENT_QUOTES,'UTF-8') ?></td></tr><?php endforeach; ?>
+   </tbody></table></div><?php endif; ?>
+  </div>
+  <?php if($liveScoreError): ?><div class="aliga-no-data">Kunne ikke hente livescore fra Bold.dk.</div>
+  <?php elseif(!$liveMatches): ?><div class="aliga-no-data">Der er ingen A-Liga-kampe i dag.</div>
+  <?php else: ?><div class="aliga-live-list">
+   <?php foreach($liveMatches as $game): $isLive=$game['status']==='inprogress'; $isFinished=$game['status']==='finished'; $hasScore=$game['homeScore']!==null && $game['awayScore']!==null; ?>
+    <div class="aliga-live-match">
+     <div class="aliga-live-top"><span><?= htmlspecialchars($game['round'],ENT_QUOTES,'UTF-8') ?></span><span class="aliga-live-state <?= $isLive?'live':($isFinished?'finished':'') ?>"><?php if($isLive): ?><?= htmlspecialchars($game['statusShort']!==''?$game['statusShort']:'LIVE',ENT_QUOTES,'UTF-8') ?><?php elseif($isFinished): ?><?= htmlspecialchars($game['statusShort']!==''?$game['statusShort']:'FT',ENT_QUOTES,'UTF-8') ?><?php else: ?><?= htmlspecialchars($game['kickoff'],ENT_QUOTES,'UTF-8') ?><?php endif; ?></span></div>
+     <div class="aliga-live-teams"><div class="aliga-live-team"><?= htmlspecialchars($game['home'],ENT_QUOTES,'UTF-8') ?></div><div class="aliga-live-score <?= $isLive?'live':(!$isFinished?'upcoming':'') ?>"><?php if($hasScore && ($isLive||$isFinished)): ?><?= (int)$game['homeScore'] ?> - <?= (int)$game['awayScore'] ?><?php else: ?>VS<?php endif; ?></div><div class="aliga-live-team away"><?= htmlspecialchars($game['away'],ENT_QUOTES,'UTF-8') ?></div></div>
+     <?php if($game['link']!=='https://bold.dk'): ?><a class="aliga-live-link" href="<?= htmlspecialchars($game['link'],ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">Kampinfo hos Bold.dk ↗</a><?php endif; ?>
+    </div>
+   <?php endforeach; ?>
+  </div><?php endif; ?>
+  <form method="post" id="aligaAddLiveIdForm" hidden><input type="hidden" name="live_ids_action" value="add"><input type="hidden" name="TurneringsID"><input type="hidden" name="GruppeID"><input type="hidden" name="StageID"><input type="hidden" name="Turnering"><input type="hidden" name="Beskrivelse"></form>
+ </div>
+ <div class="aliga-view" id="aligaViewStandings"><div class="aliga-standings"><h2><?= htmlspecialchars($leagueTitle,ENT_QUOTES,'UTF-8') ?></h2>
+ <?php if($standingsHtml===false): ?><div class="aliga-no-data">Kunne ikke hente stillingen fra A-Ligaens hjemmeside.</div><?php elseif(!$clubs): ?><div class="aliga-no-data">Der blev ikke fundet nogen hold i stillingen.</div><?php else: ?>
+ <table class="aliga-table"><thead><tr><th>#</th><th class="club-heading">KLUB</th><th>KAMPE</th><th>MÅL</th><th>V/U/T</th><th>P</th></tr></thead><tbody>
+ <?php foreach($clubs as $club): ?><tr><td class="rank"><?= htmlspecialchars($club['rank'],ENT_QUOTES,'UTF-8') ?></td><td class="club"><?php if($club['url']): ?><a href="<?= htmlspecialchars($club['url'],ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener"><?php endif; ?><?php if($club['logo']): ?><img src="<?= htmlspecialchars($club['logo'],ENT_QUOTES,'UTF-8') ?>" alt="<?= htmlspecialchars($club['name'],ENT_QUOTES,'UTF-8') ?>"><?php endif; ?><?= htmlspecialchars($club['name'],ENT_QUOTES,'UTF-8') ?><?php if($club['url']): ?></a><?php endif; ?></td><td><?= htmlspecialchars($club['matches'],ENT_QUOTES,'UTF-8') ?></td><td><?= htmlspecialchars($club['goals'],ENT_QUOTES,'UTF-8') ?></td><td><?= htmlspecialchars($club['vtu'],ENT_QUOTES,'UTF-8') ?></td><td class="points"><?= htmlspecialchars($club['points'],ENT_QUOTES,'UTF-8') ?></td></tr><?php endforeach; ?>
+ </tbody></table><?php endif; ?></div></div>
+ <div class="aliga-view" id="aligaViewUefa">
+  <div class="aliga-results-header"><h2>UEFA ranking lande – kvinder</h2><a href="https://www.uefa.com/nationalassociations/uefarankings/womenscountry/?year=2027" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <?php if($uefaRankingError): ?><div class="aliga-no-data">UEFA-ranglisten kunne ikke hentes eller blev ikke genkendt. Se den officielle rangliste hos <a href="<?= htmlspecialchars($uefaUrl,ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">UEFA</a>.</div>
+  <?php else: ?>
+   <?php if($uefaDenmark): ?><div class="aliga-uefa-denmark"><div><div class="aliga-uefa-denmark-label">Danmarks placering</div><div class="aliga-uefa-denmark-name">🇩🇰 Danmark</div><div class="aliga-uefa-denmark-points">Samlet koefficient: <?= htmlspecialchars((string)($uefaDenmark['total']!==null ? number_format($uefaDenmark['total'],3,',','.') : '—'),ENT_QUOTES,'UTF-8') ?></div></div><div class="aliga-uefa-denmark-rank">#<?= htmlspecialchars((string)$uefaDenmark['rank'],ENT_QUOTES,'UTF-8') ?></div></div>
+   <?php else: ?><div class="aliga-no-data">Danmark blev ikke fundet i den hentede rangliste.</div><?php endif; ?>
+   <h3 style="font-size:16px;margin:0 0 8px">Samlet rangliste – sæson 2026/27</h3><?php if($uefaLastUpdate!==''): ?><div style="font-size:11px;color:#777;margin:-3px 0 9px">Senest opdateret: <?= htmlspecialchars(gmdate('d.m.Y H:i',strtotime($uefaLastUpdate)),ENT_QUOTES,'UTF-8') ?> UTC</div><?php endif; ?>
+   <div class="aliga-uefa-table-wrap"><table class="aliga-uefa-table"><thead><tr><th>Plac.</th><th>Land</th><?php foreach($uefaValueHeaders as $header): ?><th><?= htmlspecialchars($header,ENT_QUOTES,'UTF-8') ?></th><?php endforeach; ?><?php if(!$uefaValueHeaders): ?><th>Point / koefficient</th><?php endif; ?></tr></thead><tbody>
+   <?php foreach($uefaRows as $country): ?><tr class="<?= preg_match('/^Denmark$/i',$country['country'])?'denmark':'' ?>"><td><?= htmlspecialchars((string)$country['rank'],ENT_QUOTES,'UTF-8') ?></td><td><?= htmlspecialchars($country['country'],ENT_QUOTES,'UTF-8') ?></td><?php if($uefaValueHeaders): foreach($uefaValueHeaders as $i=>$header): ?><td><?= htmlspecialchars((string)($country['values'][$i]??''),ENT_QUOTES,'UTF-8') ?></td><?php endforeach; else: ?><td><?= htmlspecialchars(implode(' · ',$country['values']),ENT_QUOTES,'UTF-8') ?></td><?php endif; ?></tr><?php endforeach; ?>
+   </tbody></table></div>
+  <?php endif; ?>
+ </div>
+ <div class="aliga-view" id="aligaViewUefaClubs">
+  <div class="aliga-results-header"><h2>UEFA ranking klubber – kvinder</h2><a href="https://www.uefa.com/nationalassociations/uefarankings/womensclub/?year=2027" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <?php if($uefaClubRankingError): ?><div class="aliga-no-data">UEFA's klubrangliste kunne ikke hentes eller blev ikke genkendt. Se den officielle rangliste hos <a href="<?= htmlspecialchars($uefaClubUrl,ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">UEFA</a>.</div>
+  <?php else: ?>
+   <?php if($uefaClubDanish): ?><div style="display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px">
+    <?php foreach($uefaClubDanish as $danishClub): ?><div class="aliga-uefa-denmark" style="flex:1 1 220px;margin:0"><div><div class="aliga-uefa-denmark-label">Dansk klub</div><div class="aliga-uefa-denmark-name"><?php if($danishClub['logo']!==''): ?><img src="<?= htmlspecialchars($danishClub['logo'],ENT_QUOTES,'UTF-8') ?>" alt="" style="width:28px;height:28px;object-fit:contain;vertical-align:middle;margin-right:6px"><?php endif; ?><?= htmlspecialchars($danishClub['club'],ENT_QUOTES,'UTF-8') ?></div><div class="aliga-uefa-denmark-points">Samlet koefficient: <?= htmlspecialchars((string)($danishClub['total']!==null ? number_format($danishClub['total'],3,',','.') : '—'),ENT_QUOTES,'UTF-8') ?></div></div><div class="aliga-uefa-denmark-rank">#<?= htmlspecialchars((string)$danishClub['rank'],ENT_QUOTES,'UTF-8') ?></div></div><?php endforeach; ?>
+   </div><?php endif; ?>
+   <h3 style="font-size:16px;margin:0 0 8px">Samlet rangliste – sæson 2026/27</h3><?php if($uefaClubLastUpdate!==''): ?><div style="font-size:11px;color:#777;margin:-3px 0 9px">Senest opdateret: <?= htmlspecialchars(gmdate('d.m.Y H:i',strtotime($uefaClubLastUpdate)),ENT_QUOTES,'UTF-8') ?> UTC</div><?php endif; ?>
+   <div class="aliga-uefa-table-wrap"><table class="aliga-uefa-table"><thead><tr><th>Plac.</th><th>Klub</th><th>Land</th><th>Turnering</th><?php foreach($uefaClubValueHeaders as $header): ?><th><?= htmlspecialchars($header,ENT_QUOTES,'UTF-8') ?></th><?php endforeach; ?></tr></thead><tbody>
+   <?php foreach($uefaClubRows as $club): ?><tr class="<?= $club['countryCode']==='DEN'?'denmark':'' ?>"><td><?= htmlspecialchars((string)$club['rank'],ENT_QUOTES,'UTF-8') ?></td><td style="text-align:left;font-weight:600"><?php if($club['logo']!==''): ?><img src="<?= htmlspecialchars($club['logo'],ENT_QUOTES,'UTF-8') ?>" alt="" style="width:23px;height:23px;object-fit:contain;vertical-align:middle;margin-right:6px"><?php endif; ?><?= htmlspecialchars($club['club'],ENT_QUOTES,'UTF-8') ?></td><td style="text-align:left"><?= htmlspecialchars($club['country'],ENT_QUOTES,'UTF-8') ?></td><td style="text-align:left;font-size:11px"><?= htmlspecialchars($club['competition'],ENT_QUOTES,'UTF-8') ?></td><?php foreach($uefaClubValueHeaders as $i=>$header): ?><td><?= htmlspecialchars((string)($club['values'][$i]??''),ENT_QUOTES,'UTF-8') ?></td><?php endforeach; ?></tr><?php endforeach; ?>
+   </tbody></table></div>
+  <?php endif; ?>
+ </div>
+
+ <div class="aliga-view" id="aligaViewCl">
+  <div class="aliga-results-header"><h2>Champions League – grundspil</h2><a href="https://www.uefa.com/womenschampionsleague/standings/" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <?php if($clRankingError): ?><div class="aliga-no-data">UEFA's Champions League-stilling kunne ikke hentes eller blev ikke genkendt. Se <a href="<?= htmlspecialchars($clUrl,ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">UEFA-data</a>.</div>
+  <?php else: ?>
+   <div style="font-size:12px;color:#777;margin:-4px 0 12px"><?= htmlspecialchars($clRoundName!==''?$clRoundName:'Ligafase',ENT_QUOTES,'UTF-8') ?> · Sæson 2026/27<?= $clStatus!==''?' · '.htmlspecialchars($clStatus,ENT_QUOTES,'UTF-8'):'' ?></div>
+   <?php if($clDanish): ?><div style="display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px">
+    <?php foreach($clDanish as $danishTeam): ?><div class="aliga-uefa-denmark" style="flex:1 1 220px;margin:0"><div><div class="aliga-uefa-denmark-label">Dansk klub</div><div class="aliga-uefa-denmark-name"><?php if($danishTeam['logo']!==''): ?><img src="<?= htmlspecialchars($danishTeam['logo'],ENT_QUOTES,'UTF-8') ?>" alt="" style="width:28px;height:28px;object-fit:contain;vertical-align:middle;margin-right:6px"><?php endif; ?><?= htmlspecialchars($danishTeam['name'],ENT_QUOTES,'UTF-8') ?></div><div class="aliga-uefa-denmark-points"><?= $danishTeam['played'] ?> kampe · <?= number_format($danishTeam['points'],0,',','.') ?> point</div></div><div class="aliga-uefa-denmark-rank">#<?= $danishTeam['rank'] ?></div></div><?php endforeach; ?>
+   </div><?php endif; ?>
+   <div class="aliga-uefa-table-wrap"><table class="aliga-uefa-table"><thead><tr><th>Plac.</th><th>Klub</th><th>Kampe</th><th>V</th><th>U</th><th>T</th><th>Mål</th><th>±</th><th>Point</th><th>Status</th></tr></thead><tbody>
+   <?php foreach($clRows as $team): ?><tr class="<?= $team['countryCode']==='DEN'?'denmark':'' ?>"><td><?= $team['rank'] ?></td><td style="text-align:left;font-weight:600;white-space:nowrap"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt="" style="width:23px;height:23px;object-fit:contain;vertical-align:middle;margin-right:6px"><?php endif; ?><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?></td><td><?= $team['played'] ?></td><td><?= $team['won'] ?></td><td><?= $team['drawn'] ?></td><td><?= $team['lost'] ?></td><td><?= $team['gf'] ?>-<?= $team['ga'] ?></td><td><?= $team['gd']>0?'+':'' ?><?= $team['gd'] ?></td><td style="font-weight:700"><?= number_format($team['points'],0,',','.') ?></td><td style="text-align:left;font-size:11px"><?= htmlspecialchars($team['qualification'],ENT_QUOTES,'UTF-8') ?><?= $team['live']?' · LIVE':'' ?></td></tr><?php endforeach; ?>
+   </tbody></table></div>
+   <div style="font-size:11px;color:#777;margin-top:8px">Stillingen følger UEFA's officielle placering. Danske klubber er markeret med farve.</div>
+  <?php endif; ?>
+ </div>
+
+ <div class="aliga-view" id="aligaViewClTeams">
+  <div class="aliga-results-header"><h2>UEFA Women's Champions League · CL Hold</h2><a href="https://www.uefa.com/womenschampionsleague/clubs/" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <?php if($clHoldError): ?><div class="aliga-no-data">UEFA's holdoversigt kunne ikke hentes fra stillingsdataene. Kontrollér CL Grundspil og prøv igen.</div><?php else: ?>
+   <div class="aliga-europa-section-title" style="padding-left:0">Danske klubber – vælg et hold</div>
+   <div class="aliga-europa-danish">
+    <?php foreach($clHoldTeams as $danish): if(($danish['countryCode']??'')!=='DEN') continue; ?><button type="button" class="aliga-europa-danish-card" onclick="showClTeamById('<?= htmlspecialchars($danish['id'],ENT_QUOTES,'UTF-8') ?>')">
+     <?php if($danish['logo']!==''): ?><img src="<?= htmlspecialchars($danish['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?>
+     <span class="aliga-europa-danish-info"><strong><?= htmlspecialchars($danish['name'],ENT_QUOTES,'UTF-8') ?></strong><small><?= (int)$danish['played'] ?> kampe spillet<?= $danish['rank']?' · Placering #'.(int)$danish['rank']:'' ?></small></span>
+    </button><?php endforeach; ?>
+   </div>
+   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($clHoldTeams) ?></strong> deltagende klubber</span><span><strong><?= count(array_filter($clHoldTeams,function($t){return !empty($t['active']);})) ?></strong> fortsat med</span><span><strong><?= count($clHoldMatches) ?></strong> kampe i kampdata</span><?php if($clHoldMatchError): ?><span style="color:#b45309">Kampdata kunne ikke hentes</span><?php endif; ?></div>
+   <div class="aliga-europa-layout">
+    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Alle deltagende klubber · tilbageværende hold øverst</div>
+     <?php foreach($clHoldTeams as $team): $isActive=!empty($team['active']); ?><button type="button" class="aliga-europa-club <?= ($team['countryCode']??'')==='DEN'?'denmark':'' ?>" data-cl-team-id="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" onclick="showClTeam(this)"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= htmlspecialchars($team['country'],ENT_QUOTES,'UTF-8') ?></small></span><span class="aliga-europa-status <?= $isActive?'active':($team['progress']!=='Status afventer'?'out':'') ?>"><?= htmlspecialchars($team['progress'],ENT_QUOTES,'UTF-8') ?></span></button><?php endforeach; ?>
+    </div>
+    <div class="aliga-europa-detail" id="aligaClTeamDetail"><div class="aliga-no-data">Vælg en klub for at se dens tidligere og kommende kampe.</div></div>
+   </div>
+   <script type="application/json" id="aligaClHoldMatchesData"><?= json_encode($clHoldMatches,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+  <?php endif; ?>
+ </div>
+
+
+ <div class="aliga-view" id="aligaViewPokal">
+  <div class="aliga-results-header"><h2>KvindePokalen · Pokal</h2><a href="<?= htmlspecialchars($pokalSourceUrl,ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: DR ↗</a></div>
+  <?php if($pokalError): ?><div class="aliga-no-data">Pokalturneringens kampprogram kunne ikke hentes. Prøv at opdatere siden senere.</div><?php else: ?>
+   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($pokalTeams) ?></strong> deltagende hold</span><span><strong><?= count(array_filter($pokalTeams,function($t){return !empty($t['active']);})) ?></strong> fortsat med</span><span><strong><?= count($pokalMatches) ?></strong> kampe i kampprogrammet</span></div>
+   <div class="aliga-europa-layout">
+    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Alle deltagende hold · tilbageværende hold øverst</div>
+     <input type="search" id="aligaPokalTeamFilter" class="aliga-team-filter" placeholder="Søg efter hold..." oninput="filterPokalTeams()" aria-label="Søg efter hold i Pokalturneringen">
+     <div class="aliga-team-filter-count" id="aligaPokalTeamFilterCount"><?= count($pokalTeams) ?> hold</div>
+     <?php foreach($pokalTeams as $team): $active=!empty($team['active']); ?><button type="button" class="aliga-europa-club" data-pokal-team="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" data-pokal-search="<?= htmlspecialchars($team['name'].' '.$team['progress'],ENT_QUOTES,'UTF-8') ?>" onclick="showPokalTeam(this)"><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= (int)$team['matches'] ?> kampe registreret</small></span><span class="aliga-europa-status <?= $active?'active':($team['lastRound']!==''?'out':'') ?>"><?= htmlspecialchars($team['progress'],ENT_QUOTES,'UTF-8') ?></span></button><?php endforeach; ?>
+     <div class="aliga-team-filter-empty" id="aligaPokalTeamFilterEmpty" hidden>Ingen hold matcher søgningen.</div>
+    </div>
+    <div class="aliga-europa-detail" id="aligaPokalDetail"><div class="aliga-no-data">Vælg et hold for at se dets tidligere og kommende kampe.</div></div>
+   </div>
+   <script type="application/json" id="aligaPokalMatchesData"><?= json_encode($pokalMatches,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+  <?php endif; ?>
+ </div>
+
+
+ <div class="aliga-view" id="aligaViewHold">
+  <div class="aliga-results-header"><h2>A-Liga · Holdoversigt</h2><span style="font-size:11px;color:#8792a0">Kampe på tværs af turneringer</span></div>
+  <?php if(!$aligaTeamOverview): ?><div class="aliga-no-data">Holdene kunne ikke hentes fra A-Ligaens stilling.</div><?php else: ?>
+   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($aligaTeamOverview) ?></strong> A-Liga-hold</span><span><strong><?= count($aligaTeamMatches) ?></strong> kampe hentet på tværs af turneringer</span><span>Viser de seneste 5 spillede og kommende kampe frem til <?= htmlspecialchars($overviewLimit->format('d.m.Y'),ENT_QUOTES,'UTF-8') ?></span></div>
+   <div class="aliga-europa-layout">
+    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Alle hold i A-Ligaen</div>
+     <input type="search" id="aligaHoldTeamFilter" class="aliga-team-filter" placeholder="Søg efter hold..." oninput="filterAligaHoldTeams()" aria-label="Søg efter hold i A-Ligaen">
+     <div class="aliga-team-filter-count" id="aligaHoldTeamFilterCount"><?= count($aligaTeamOverview) ?> hold</div>
+     <?php foreach($aligaTeamOverview as $team): ?><button type="button" class="aliga-europa-club" data-aliga-hold-id="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" data-aliga-hold-search="<?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?>" onclick="showAligaHoldTeam(this)"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= (int)$team['played'] ?> spillede · <?= (int)$team['upcoming'] ?> kommende</small></span></button><?php endforeach; ?>
+     <div class="aliga-team-filter-empty" id="aligaHoldTeamFilterEmpty" hidden>Ingen hold matcher søgningen.</div>
+    </div>
+    <div class="aliga-europa-detail" id="aligaHoldDetail"><div class="aliga-no-data">Vælg et hold for at se dets seneste og kommende kampe.</div></div>
+   </div>
+   <script type="application/json" id="aligaHoldMatchesData"><?= json_encode($aligaTeamMatches,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+  <?php endif; ?>
+ </div>
+
+ <div class="aliga-view" id="aligaViewEuropa">
+  <div class="aliga-results-header"><h2>UEFA Women's Europa Cup · EL Hold</h2><a href="https://www.uefa.com/womenseuropacup/clubs/" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <?php if($europaError): ?><div class="aliga-no-data">UEFA's klubdata kunne ikke hentes. Prøv at opdatere siden senere.</div><?php else: ?>
+   <?php if($europaDanishTeams): ?><div class="aliga-europa-section-title" style="padding-left:0">Danske klubber – deltagelse og status</div>
+    <div class="aliga-europa-danish">
+     <?php foreach($europaDanishTeams as $danish): ?><button type="button" class="aliga-europa-danish-card" onclick="showEuropaTeamById('<?= htmlspecialchars($danish['id'],ENT_QUOTES,'UTF-8') ?>')">
+      <?php if($danish['logo']!==''): ?><img src="<?= htmlspecialchars($danish['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?>
+      <span class="aliga-europa-danish-info"><strong><?= htmlspecialchars($danish['name'],ENT_QUOTES,'UTF-8') ?></strong><small><?= htmlspecialchars($danish['progress'],ENT_QUOTES,'UTF-8') ?> · <?= $danish['active']?'Fortsat med':'Slået ud' ?></small></span>
+     </button><?php endforeach; ?>
+    </div>
+   <?php endif; ?>
+   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($europaTeams) ?></strong> deltagende klubber</span><span><strong><?= count($europaActiveIds) ?></strong> fortsat med</span><span><strong><?= count($europaMatches) ?></strong> kampe i kampdata</span></div>
+   <div class="aliga-europa-layout">
+    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Deltagende klubber</div>
+     <?php foreach($europaTeams as $team): $active=isset($europaActiveIds[$team['id']]); $statusText=$active?'Fortsat med':($europaStatusKnown?'Slået ud':'Status afventer'); ?><button type="button" class="aliga-europa-club <?= $team['countryCode']==='DEN'?'denmark':'' ?>" data-team-id="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" onclick="showEuropaTeam(this)"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= htmlspecialchars($team['country'],ENT_QUOTES,'UTF-8') ?></small></span><span class="aliga-europa-status <?= $active?'active':($europaStatusKnown?'out':'') ?>"><?= $statusText ?></span></button><?php endforeach; ?>
+    </div>
+    <div class="aliga-europa-detail" id="aligaEuropaDetail"><div class="aliga-no-data">Vælg en klub for at se dens spillede og kommende kampe.</div></div>
+   </div>
+   <script type="application/json" id="aligaEuropaMatchesData"><?= json_encode($europaMatches,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+   <script type="application/json" id="aligaEuropaUpcomingData"><?= json_encode($europaTeamUpcoming,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+  <?php endif; ?>
+ </div>
+
+ <div class="aliga-view" id="aligaViewBracket">
+  <div class="aliga-results-header"><h2>UEFA Women's Europa Cup · EL Kampe</h2><a href="https://www.uefa.com/womenseuropacup/" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
+  <div class="aliga-bracket-note">Turneringstræet følger UEFA's officielle lodtrækning. Ukendte deltagere vises som vinderen af den foregående kamp. Kampe og resultater opdateres fra UEFA.</div>
+  <div class="aliga-bracket-scroll"><div class="aliga-bracket" id="aligaEuropaBracket"></div></div>
+  <script type="application/json" id="aligaEuropaBracketData"><?= json_encode($europaBracket,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
+ </div>
+
+ <div class="aliga-view" id="aligaViewLinks"><div class="aliga-standings"><h2>Links</h2><div class="aliga-links"><a href="https://hbkogew.eventii.dk" target="_blank" rel="noopener">Billetter</a><a href="https://hbkogewomen.dk" target="_blank" rel="noopener">Klub hjemmeside</a><a href="https://bold.dk/livescore" target="_blank" rel="noopener">Bold.dk Livescore</a><a href="https://www.uefa.com/womenschampionsleague/standings/" target="_blank" rel="noopener">Champions league stilling</a><a href="https://www.uefa.com/nationalassociations/uefarankings/womenscountry/" target="_blank" rel="noopener">UEFA Lande rangliste</a><a href="https://www.uefa.com/nationalassociations/uefarankings/womensclub/" target="_blank" rel="noopener">UEFA klub rangliste</a></div></div></div>
+</div>
+<script>
+var aligaViews=['matches','live','standings','cl','clTeams','pokal','hold','uefa','uefaClubs','europa','bracket','links'];
+function addLiveId(tid,gid,sid,name,description){var f=document.getElementById('aligaAddLiveIdForm');if(!f)return;var selected=description||'TurneringsID';f.elements['TurneringsID'].value=selected==='TurneringsID'?(parseInt(tid,10)||-1):-1;f.elements['GruppeID'].value=selected==='GruppeID'?(parseInt(gid,10)||-1):-1;f.elements['StageID'].value=selected==='StageID'?(parseInt(sid,10)||-1):-1;f.elements['Turnering'].value=selected==='Turnering'?(name||''):'';f.elements['Beskrivelse'].value=selected==='TurneringsID'?(name||'TurneringsID'):selected==='Turnering'?(name||'Turnering'):selected;f.submit();}
+
+function showAligaView(view){
+ if(aligaViews.indexOf(view)===-1)view='matches';
+ aligaViews.forEach(function(v){var el=document.getElementById('aligaView'+v.charAt(0).toUpperCase()+v.slice(1));var tab=document.getElementById('aligaTab'+v.charAt(0).toUpperCase()+v.slice(1));if(el)el.classList.toggle('active',view===v);if(tab)tab.classList.toggle('active',view===v);});
+ try{sessionStorage.setItem('aligaActiveView',view);}catch(e){}
+ if(view==='bracket')renderEuropaBracket();
+}
+
+function showClTeamById(id){
+ var button=document.querySelector('.aliga-europa-club[data-cl-team-id="'+String(id).replace(/["\\]/g,'')+'"]');
+ if(button)showClTeam(button);
+}
+function showClTeam(button){
+ var id=button.getAttribute('data-cl-team-id');
+ document.querySelectorAll('.aliga-europa-club[data-cl-team-id]').forEach(function(b){b.classList.toggle('selected',b===button);});
+ var dataEl=document.getElementById('aligaClHoldMatchesData'),detail=document.getElementById('aligaClTeamDetail');
+ if(!dataEl||!detail)return;
+ var matches=[];try{matches=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ var nameEl=button.querySelector('.aliga-europa-club-name');var clubName=nameEl?nameEl.childNodes[0].textContent.trim():'Klub';
+ var selected=matches.filter(function(m){return m.homeId===id||m.awayId===id;});
+ var now=new Date();
+ var played=selected.filter(function(m){return ['FINISHED','AWARDED','ABANDONED'].indexOf(m.status)!==-1||(m.homeScore!==null&&m.awayScore!==null&&m.date&&new Date(m.date)<now);});
+ var upcoming=selected.filter(function(m){return played.indexOf(m)===-1;});
+ function renderMatch(m){var d=m.date?new Date(m.date):null;var date=d&&!isNaN(d.getTime())?d.toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):'Dato afventer';var score=(m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–';return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+date+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.round||"UEFA Women's Champions League")+'</div></div><div class="aliga-europa-match-score">'+score+'</div></div>';}
+ var html='<h3>'+escapeEuropa(clubName)+'</h3><div class="aliga-europa-detail-sub">Kampe i UEFA Women’s Champions League 2026/27</div><div class="aliga-europa-group-title">Tidligere kampe</div>';
+ html+=played.length?played.slice().reverse().map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen tidligere kampe fundet i UEFA’s kampdata.</div>';
+ html+='<div class="aliga-europa-group-title">Kommende kampe</div>';
+ html+=upcoming.length?upcoming.map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';
+ detail.innerHTML=html;
+}
+
+
+function filterPokalTeams(){
+ var input=document.getElementById('aligaPokalTeamFilter');
+ var list=document.querySelectorAll('[data-pokal-team]');
+ var query=(input?input.value:'').toLocaleLowerCase('da-DK').trim();
+ var visible=0;
+ list.forEach(function(button){
+  var haystack=(button.getAttribute('data-pokal-search')||button.textContent||'').toLocaleLowerCase('da-DK');
+  var show=!query||haystack.indexOf(query)!==-1;
+  button.style.display=show?'':'none';
+  if(show)visible++;
+ });
+ var count=document.getElementById('aligaPokalTeamFilterCount');
+ var empty=document.getElementById('aligaPokalTeamFilterEmpty');
+ if(count)count.textContent=visible+' af '+list.length+' hold';
+ if(empty)empty.hidden=visible!==0;
+}
+
+
+function filterAligaHoldTeams(){
+ var input=document.getElementById('aligaHoldTeamFilter'),q=(input?input.value:'').toLocaleLowerCase('da-DK');
+ var list=document.querySelectorAll('[data-aliga-hold-id]'),visible=0;
+ list.forEach(function(button){var hay=(button.getAttribute('data-aliga-hold-search')||button.textContent||'').toLocaleLowerCase('da-DK');var show=hay.indexOf(q)!==-1;button.style.display=show?'':'none';if(show)visible++;});
+ var count=document.getElementById('aligaHoldTeamFilterCount'),empty=document.getElementById('aligaHoldTeamFilterEmpty');if(count)count.textContent=visible+' af '+list.length+' hold';if(empty)empty.hidden=visible!==0;
+}
+function showAligaHoldTeam(button){
+ var id=button.getAttribute('data-aliga-hold-id');
+ document.querySelectorAll('[data-aliga-hold-id]').forEach(function(b){b.classList.toggle('selected',b===button);});
+ var dataEl=document.getElementById('aligaHoldMatchesData'),detail=document.getElementById('aligaHoldDetail');if(!dataEl||!detail)return;
+ var all=[];try{all=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ var nameEl=button.querySelector('.aliga-europa-club-name'),name=nameEl?nameEl.childNodes[0].textContent.trim():id;
+ function norm(v){return String(v||'').toLocaleLowerCase('da-DK').replace(/æ/g,'ae').replace(/ø/g,'oe').replace(/å/g,'aa').replace(/\b(women|women's|kvinder|kvindefodbold|wfc|fc|if|bk|boldklub|fodbold)\b/g,' ').replace(/[^a-z0-9]/g,'');}
+ var key=norm(name),selected=all.filter(function(m){var h=norm(m.home),a=norm(m.away);return h===key||a===key||(key.length>=5&&(h.indexOf(key)!==-1||key.indexOf(h)!==-1||a.indexOf(key)!==-1||key.indexOf(a)!==-1));});
+ var now=new Date(),today=new Date(now.getFullYear(),now.getMonth(),now.getDate()),limit=new Date(today);limit.setMonth(limit.getMonth()+3);
+ function dateObj(s){var p=String(s||'').slice(0,10).split('-');return p.length===3?new Date(+p[0],+p[1]-1,+p[2]):null;}
+ function isPlayed(m){var d=dateObj(m.date);return !!m.played&&!!d&&d<=today;}
+ var played=selected.filter(isPlayed).sort(function(a,b){return (b.date+' '+(b.time||'')).localeCompare(a.date+' '+(a.time||''));}).slice(0,5);
+ var upcoming=selected.filter(function(m){var d=dateObj(m.date);return !isPlayed(m)&&d&&d>=today&&d<=limit;}).sort(function(a,b){return (a.date+' '+(a.time||'')).localeCompare(b.date+' '+(b.time||''));});
+ function render(m){var d=dateObj(m.date),date=d?d.toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):m.date;var score=(isPlayed(m)&&m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–';return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+escapeEuropa(date)+(m.time?' · '+escapeEuropa(m.time):'')+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.competition||'Turnering')+(m.round?' · '+escapeEuropa(m.round):'')+'</div></div><div class="aliga-europa-match-score">'+score+'</div></div>';}
+ var html='<h3>'+escapeEuropa(name)+'</h3><div class="aliga-europa-detail-sub">Kampe på tværs af turneringer · seneste 5 spillede kampe</div><div class="aliga-europa-group-title">Seneste spillede kampe</div>';
+ html+=played.length?played.map(render).join(''):'<div class="aliga-europa-empty">Ingen spillede kampe fundet i de tilgængelige turneringsdata.</div>';
+ html+='<div class="aliga-europa-group-title">Kommende kampe · næste 3 måneder</div>';
+ html+=upcoming.length?upcoming.map(render).join(''):'<div class="aliga-europa-empty">Ingen kommende kampe fundet i perioden.</div>';
+ detail.innerHTML=html;
+}
+
+function showPokalTeam(button){
+ var id=button.getAttribute('data-pokal-team');
+ document.querySelectorAll('[data-pokal-team]').forEach(function(b){b.classList.toggle('selected',b===button);});
+ var dataEl=document.getElementById('aligaPokalMatchesData'),detail=document.getElementById('aligaPokalDetail');
+ if(!dataEl||!detail)return;
+ var matches=[];try{matches=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ var nameEl=button.querySelector('.aliga-europa-club-name'),clubName=nameEl?nameEl.childNodes[0].textContent.trim():id;
+ var selected=matches.filter(function(m){return m.home===id||m.away===id;});
+ var now=new Date();
+ var todayLocal=new Date(now.getFullYear(),now.getMonth(),now.getDate());
+ var played=selected.filter(function(m){
+  // En fremtidig dato har altid prioritet over eventuelle scorefelter i kildedata.
+  var matchDate=m.date?new Date(m.date+'T12:00:00'):null;
+  if(matchDate&&!isNaN(matchDate.getTime())&&matchDate>todayLocal)return false;
+  return !!m.played||((m.homeScore!==null&&m.awayScore!==null)&&matchDate&&!isNaN(matchDate.getTime())&&matchDate<todayLocal);
+ });
+ var upcoming=selected.filter(function(m){return played.indexOf(m)===-1;});
+ function renderMatch(m){var date=m.date?new Date(m.date+'T12:00:00').toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):escapeEuropa(m.dateText||'Dato afventer');var score=m.result||((m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–');return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+date+(m.time?' · '+escapeEuropa(m.time):'')+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.round||'KvindePokalen')+'</div></div><div class="aliga-europa-match-score">'+escapeEuropa(score)+'</div></div>';}
+ var html='<h3>'+escapeEuropa(clubName)+'</h3><div class="aliga-europa-detail-sub">Kampe i KvindePokalen 2026/27</div><div class="aliga-europa-group-title">Tidligere kampe</div>';
+ html+=played.length?played.slice().reverse().map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen tidligere kampe fundet.</div>';
+ html+='<div class="aliga-europa-group-title">Kommende kampe</div>';
+ html+=upcoming.length?upcoming.map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';
+ detail.innerHTML=html;
+}
+
+function showEuropaTeamById(id){
+ var button=document.querySelector('.aliga-europa-club[data-team-id="'+String(id).replace(/["\\]/g,'')+'"]');
+ if(!button)return;
+ showEuropaTeam(button);
+}
+
+function showEuropaTeam(button){
+ var id=button.getAttribute('data-team-id');
+ document.querySelectorAll('.aliga-europa-club').forEach(function(b){b.classList.toggle('selected',b===button);});
+ var dataEl=document.getElementById('aligaEuropaMatchesData'),upcomingEl=document.getElementById('aligaEuropaUpcomingData'),detail=document.getElementById('aligaEuropaDetail');
+ if(!dataEl||!detail)return;
+ var matches=[],roundMap={};try{matches=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ try{roundMap=JSON.parse(upcomingEl?upcomingEl.textContent:'{}')||{};}catch(e){}
+ var name=button.querySelector('.aliga-europa-club-name');var clubName=name?name.childNodes[0].textContent.trim():'Klub';
+ var selected=matches.filter(function(m){return m.homeId===id||m.awayId===id;});
+ var now=new Date();var played=selected.filter(function(m){return m.status==='FINISHED'||m.status==='AWARDED'||m.status==='ABANDONED'||(m.homeScore!==null&&m.awayScore!==null&&new Date(m.date)<now);});
+ var upcoming=selected.filter(function(m){return played.indexOf(m)===-1;});
+ var planned=roundMap[id]||null;
+ function renderMatch(m){var d=m.date?new Date(m.date):null;var date=d&&!isNaN(d.getTime())?d.toLocaleDateString('da-DK',{day:'2-digit',month:'2-digit',year:'numeric'}):'Dato afventer';var score=(m.homeScore!==null&&m.awayScore!==null)?m.homeScore+' – '+m.awayScore:'–';return '<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+date+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div><div class="aliga-europa-round">'+escapeEuropa(m.round||'')+'</div></div><div class="aliga-europa-match-score">'+score+'</div></div>';}
+ function renderDateRange(from,to){var f=from?new Date(from+'T12:00:00'):null,t=to?new Date(to+'T12:00:00'):null;var opts={day:'2-digit',month:'2-digit',year:'numeric'};if(f&&!isNaN(f.getTime())&&t&&!isNaN(t.getTime()))return f.toLocaleDateString('da-DK',opts)+' – '+t.toLocaleDateString('da-DK',opts);if(f&&!isNaN(f.getTime()))return 'Fra '+f.toLocaleDateString('da-DK',opts);return 'Dato ikke fastlagt';}
+ var html='<h3>'+escapeEuropa(clubName)+'</h3><div class="aliga-europa-detail-sub">'+(button.classList.contains('denmark')?'Dansk klub · ':'')+'Kampe i UEFA Women’s Europa Cup</div><div class="aliga-europa-group-title">Spillede kampe</div>';
+ html+=played.length?played.map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen spillede kampe fundet.</div>';
+ html+='<div class="aliga-europa-group-title">Kommende kampe</div>';
+ if(upcoming.length){html+=upcoming.map(renderMatch).join('');}
+ else if(planned){var pairing=planned.opponent?escapeEuropa(clubName)+' – '+escapeEuropa(planned.opponent):planned.round;var note=planned.opponent?'Modstanderen er udledt af UEFA’s turneringsbracket · Kamptidspunkt afventer UEFA':'Modstander afventer afslutning af foregående runde';html+='<div class="aliga-europa-match"><div class="aliga-europa-match-date">'+escapeEuropa(renderDateRange(planned.from,planned.to))+'</div><div><div class="aliga-europa-match-teams">'+pairing+'</div><div class="aliga-europa-round">'+escapeEuropa(planned.round)+' · '+escapeEuropa(note)+'</div></div><div class="aliga-europa-match-score">–</div></div>';}
+ else {html+='<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';}
+ detail.innerHTML=html;
+}
+function escapeEuropa(s){return String(s||'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+
+function renderEuropaBracket(){
+ var host=document.getElementById('aligaEuropaBracket'),dataEl=document.getElementById('aligaEuropaBracketData');
+ if(!host||!dataEl)return;
+ var data={};try{data=JSON.parse(dataEl.textContent||'{}');}catch(e){}
+ function esc(s){return escapeEuropa(s||'');}
+ function fmtDate(v){if(!v)return 'Dato afventer';var d=new Date(v);return isNaN(d.getTime())?'Dato afventer':d.toLocaleDateString('da-DK',{day:'2-digit',month:'short'});}
+ function participant(p){var cls='aliga-bracket-team'+(p.countryCode==='DEN'?' danish':'');return '<div class="'+cls+'">'+(p.logo?'<img src="'+esc(p.logo)+'" alt="">':'<span class="aliga-bracket-placeholder">○</span>')+'<span>'+esc(p.name)+'</span></div>';}
+ function matchCard(node,roundLabel){
+  if(!node)return '<div class="aliga-bracket-card empty"><div class="aliga-bracket-round">'+esc(roundLabel)+'</div><div class="aliga-bracket-team">Afventer lodtrækning</div></div>';
+  var parts=node.participants||[];while(parts.length<2)parts.push({name:'Afventer modstander'});
+  var matches=node.matches||[];var matchHtml='';
+  if(matches.length){matchHtml=matches.map(function(m){var date=fmtDate(m.date);var score=(m.homeScore!==null&&m.awayScore!==null)?m.homeScore+'–'+m.awayScore:'VS';return '<div class="aliga-bracket-leg"><span>'+date+'</span><b>'+score+'</b></div>';}).join('');}
+  else matchHtml='<div class="aliga-bracket-leg pending">'+esc(node.round||roundLabel)+' · Kampdato afventer</div>';
+  return '<div class="aliga-bracket-card"><div class="aliga-bracket-round">'+esc(roundLabel||node.round)+'</div>'+participant(parts[0])+participant(parts[1])+'<div class="aliga-bracket-legs">'+matchHtml+'</div></div>';
+ }
+ function column(title,nodes){return '<div class="aliga-bracket-column"><div class="aliga-bracket-column-title">'+esc(title)+'</div><div class="aliga-bracket-column-list">'+(nodes||[]).map(function(n){return matchCard(n,title);}).join('')+'</div></div>';}
+ var left=data.left||{},right=data.right||{},names=data.roundNames||{};
+ var r16=names['0']||'Ottendedelsfinaler',qf=names['1']||'Kvartfinaler',sf=names['2']||'Semifinaler',finalName=names['3']||'Finale';
+ var finalCard=matchCard(data.final,finalName);
+ host.innerHTML=column(r16,left.round16)+column(qf,left.quarter)+column(sf,left.semi?[left.semi]:[]).replace('class="aliga-bracket-column"','class="aliga-bracket-column centre-left"')+'<div class="aliga-bracket-final"><div class="aliga-bracket-column-title">'+esc(finalName)+'</div>'+finalCard+'</div>'+column(sf,right.semi?[right.semi]:[]).replace('class="aliga-bracket-column"','class="aliga-bracket-column centre-right"')+column(qf,right.quarter)+column(r16,right.round16);
+}
+
+function filterAllLiveScores(){
+ var search=(document.getElementById('aligaAllLiveSearch')?.value||'').trim().toLocaleLowerCase();
+ var tournament=document.getElementById('aligaAllLiveTournament')?.value||'';
+ var status=document.getElementById('aligaAllLiveStatus')?.value||'';
+ var rows=document.querySelectorAll('#aligaAllLiveRows tr');var visible=0;
+ rows.forEach(function(row){
+  var matchesSearch=!search||row.textContent.toLocaleLowerCase().indexOf(search)!==-1;
+  var matchesTournament=!tournament||row.getAttribute('data-tournament')===tournament;
+  var matchesStatus=!status||row.getAttribute('data-status')===status;
+  var show=matchesSearch&&matchesTournament&&matchesStatus;row.hidden=!show;if(show)visible++;
+ });
+ var count=document.getElementById('aligaAllLiveCount');if(count)count.textContent=visible+' af '+rows.length+' kampe';
+}
+
+function toggleAllLiveScores(){
+ var panel=document.getElementById('aligaAllLiveScores');
+ if(!panel)return;
+ panel.hidden=!panel.hidden;
+ var button=document.querySelector('.aliga-live-all-toggle');
+ if(button)button.setAttribute('aria-expanded',panel.hidden?'false':'true');
+}
+function refreshAligaPage(){
+ try{sessionStorage.setItem('aligaActiveView',getAligaActiveView());}catch(e){}
+ window.location.reload();
+}
+function getAligaActiveView(){
+ for(var i=0;i<aligaViews.length;i++){var el=document.getElementById('aligaView'+aligaViews[i].charAt(0).toUpperCase()+aligaViews[i].slice(1));if(el&&el.classList.contains('active'))return aligaViews[i];}
+ return 'matches';
+}
+try{var savedAligaView=sessionStorage.getItem('aligaActiveView');if(savedAligaView&&aligaViews.indexOf(savedAligaView)!==-1)showAligaView(savedAligaView);}catch(e){}
+// Opdater kun livescorevisningen automatisk, så brugerens øvrige faner ikke afbrydes.
+window.setInterval(function(){if(getAligaActiveView()==='live'){try{sessionStorage.setItem('aligaActiveView','live');}catch(e){}window.location.reload();}},60000);
+function showAligaRound(id){
+ var select=document.getElementById('aligaRoundSelect');
+ document.querySelectorAll('#aligaViewMatches .aliga-round').forEach(function(r){r.style.display='none';});
+ var selected=document.getElementById('aliga-round-'+id);
+ if(selected)selected.style.display='block';
+ if(select)select.value=id;
+ updateAligaRoundButtons();
+}
+function changeAligaRound(direction){
+ var select=document.getElementById('aligaRoundSelect');
+ if(!select || !select.options.length)return;
+ var next=select.selectedIndex+direction;
+ if(next<0 || next>=select.options.length)return;
+ select.selectedIndex=next;
+ showAligaRound(select.value);
+}
+function updateAligaRoundButtons(){
+ var select=document.getElementById('aligaRoundSelect');
+ var buttons=document.querySelectorAll('.aliga-round-arrow');
+ if(!select || buttons.length!==2)return;
+ buttons[0].disabled=select.selectedIndex<=0;
+ buttons[1].disabled=select.selectedIndex>=select.options.length-1;
+}
+updateAligaRoundButtons();
+</script>
