@@ -815,9 +815,10 @@ $overviewClEntries=[]; foreach($clHoldTeams as $t) if(($t['countryCode']??'')===
 $overviewElEntries=[]; foreach($europaTeams as $id=>$t) if(($t['countryCode']??'')==='DEN') { $act=isset($europaActiveIds[$id]); $overviewElEntries[]=['name'=>$t['name'],'active'=>$act,'text'=>$act?'Fortsat med':($europaStatusKnown?'Slået ud':'Status afventer')]; }
 foreach($aligaTeamOverview as $key=>&$team) {
     $team['comps']=[
-        'P'=>['label'=>'KvindePokalen','status'=>$overviewCompStatus($key,$overviewPokalEntries)],
+        // P står længst til højre, da alle hold deltager i pokalen.
         'E'=>['label'=>"UEFA Women's Europa Cup",'status'=>$overviewCompStatus($key,$overviewElEntries)],
         'C'=>['label'=>"UEFA Women's Champions League",'status'=>$overviewCompStatus($key,$overviewClEntries)],
+        'P'=>['label'=>'KvindePokalen','status'=>$overviewCompStatus($key,$overviewPokalEntries)],
     ];
 }
 unset($team);
