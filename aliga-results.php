@@ -867,6 +867,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
 @media(max-width:650px){.aliga-bracket{min-height:600px;gap:7px;min-width:1020px}.aliga-bracket-card{padding:7px 5px}.aliga-bracket-team{font-size:9px}}
 
 .aliga-comp-badges{display:inline-flex;gap:3px;flex:0 0 auto}.aliga-comp-badge{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;box-sizing:border-box;border:1px solid #17314b;border-radius:3px;font-size:9px;font-weight:800;line-height:1;color:#17314b;background:#fff;cursor:default}.aliga-comp-badge.out{border-color:#d3d9e0;color:#b4bdc7;background:transparent}
+.aliga-upcoming-all{display:block;width:100%;box-sizing:border-box;margin:0 0 10px;padding:8px 10px;border:1px solid #cbd9e8;border-radius:7px;background:#f4f8fc;color:#17314b;font-size:12px;font-weight:700;text-align:left;cursor:pointer}.aliga-upcoming-all:hover{background:#eaf1f8}.aliga-upcoming-all.selected{background:#fff0f3;border-color:#efb5c5;color:#9f2347}.aliga-europa-match.danish .aliga-europa-match-teams{color:#9f2347}
 .aliga-team-filter{display:block;width:100%;box-sizing:border-box;margin:0 0 5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;color:#24364b;background:#fff}.aliga-team-filter:focus{outline:2px solid #cbd9e8;outline-offset:1px}.aliga-team-filter-count{font-size:10px;color:#8792a0;margin:0 2px 5px}.aliga-team-filter-empty{font-size:11px;color:#7b8794;padding:10px 4px}
 .aliga-live-admin{margin:0 0 12px;padding:12px;background:#f7f9fc;border:1px solid #e0e6ee;border-radius:9px}.aliga-live-admin h3{margin:4px 0 8px;font-size:13px}.aliga-live-admin p{font-size:11px;color:#687789;margin:10px 0 0}.aliga-id-edit{width:75px;max-width:100%;box-sizing:border-box;padding:5px;border:1px solid #ccd5df;border-radius:4px;font-size:11px}.aliga-name-edit{width:145px}.aliga-live-admin button,.aliga-id-add{border:0;border-radius:5px;padding:5px 7px;margin:2px;background:#e8eef6;color:#234365;cursor:pointer;font-size:10px}.aliga-live-admin button[value="delete"]{background:#f8e9e9;color:#9b3030}.aliga-id-add{padding:3px 5px;text-decoration:underline}</style>
 <div class="aliga-results">
@@ -1040,7 +1041,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
    <?php endif; ?>
    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($europaTeams) ?></strong> deltagende klubber</span><span><strong><?= count($europaActiveIds) ?></strong> fortsat med</span><span><strong><?= count($europaMatches) ?></strong> kampe i kampdata</span></div>
    <div class="aliga-europa-layout">
-    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Deltagende klubber</div>
+    <div class="aliga-europa-clubs"><button type="button" class="aliga-upcoming-all" id="aligaEuropaUpcomingAll" onclick="showEuropaUpcomingAll()">📅 Alle kommende kampe</button><div class="aliga-europa-section-title">Deltagende klubber</div>
      <?php foreach($europaTeams as $team): $active=isset($europaActiveIds[$team['id']]); $statusText=$active?'Fortsat med':($europaStatusKnown?'Slået ud':'Status afventer'); ?><button type="button" class="aliga-europa-club <?= $team['countryCode']==='DEN'?'denmark':'' ?>" data-team-id="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" onclick="showEuropaTeam(this)"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= htmlspecialchars($team['country'],ENT_QUOTES,'UTF-8') ?></small></span><span class="aliga-europa-status <?= $active?'active':($europaStatusKnown?'out':'') ?>"><?= $statusText ?></span></button><?php endforeach; ?>
     </div>
     <div class="aliga-europa-detail" id="aligaEuropaDetail"><div class="aliga-no-data">Vælg en klub for at se dens spillede og kommende kampe.</div></div>
@@ -1172,6 +1173,7 @@ function showEuropaTeamById(id){
 
 function showEuropaTeam(button){
  var id=button.getAttribute('data-team-id');
+ var allBtn=document.getElementById('aligaEuropaUpcomingAll');if(allBtn)allBtn.classList.remove('selected');
  document.querySelectorAll('.aliga-europa-club').forEach(function(b){b.classList.toggle('selected',b===button);});
  var dataEl=document.getElementById('aligaEuropaMatchesData'),upcomingEl=document.getElementById('aligaEuropaUpcomingData'),detail=document.getElementById('aligaEuropaDetail');
  if(!dataEl||!detail)return;
@@ -1190,6 +1192,42 @@ function showEuropaTeam(button){
  else {html+='<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';}
  html+='<div class="aliga-europa-group-title">Spillede kampe</div>';
  html+=played.length?played.slice().reverse().map(renderMatch).join(''):'<div class="aliga-europa-empty">Ingen spillede kampe fundet.</div>';
+ detail.innerHTML=html;
+}
+// Viser alle kommende Europa Cup-kampe i detaljefeltet, grupperet pr. runde.
+// Er der endnu ingen kampe i UEFA's feed, vises parringer udledt af turneringstræet.
+function showEuropaUpcomingAll(){
+ var detail=document.getElementById('aligaEuropaDetail'),dataEl=document.getElementById('aligaEuropaMatchesData'),upcomingEl=document.getElementById('aligaEuropaUpcomingData');
+ if(!detail||!dataEl)return;
+ document.querySelectorAll('.aliga-europa-club[data-team-id]').forEach(function(b){b.classList.remove('selected');});
+ var allBtn=document.getElementById('aligaEuropaUpcomingAll');if(allBtn)allBtn.classList.add('selected');
+ var matches=[],roundMap={};try{matches=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ try{roundMap=JSON.parse(upcomingEl?upcomingEl.textContent:'{}')||{};}catch(e){}
+ var danish={};document.querySelectorAll('.aliga-europa-club.denmark[data-team-id]').forEach(function(b){danish[b.getAttribute('data-team-id')]=true;});
+ var now=new Date();
+ var upcoming=matches.filter(function(m){var played=m.status==='FINISHED'||m.status==='AWARDED'||m.status==='ABANDONED'||(m.homeScore!==null&&m.awayScore!==null&&new Date(m.date)<now);return !played;});
+ upcoming.sort(function(a,b){return String(a.date||'').localeCompare(String(b.date||''));});
+ var opts={day:'2-digit',month:'2-digit',year:'numeric'};
+ function fmt(v){var d=v?new Date(v):null;return d&&!isNaN(d.getTime())?d.toLocaleDateString('da-DK',opts)+' · '+d.toLocaleTimeString('da-DK',{hour:'2-digit',minute:'2-digit'}):'Dato afventer';}
+ function fmtRange(f,t){var a=f?new Date(f+'T12:00:00'):null,b=t?new Date(t+'T12:00:00'):null;if(a&&!isNaN(a.getTime())&&b&&!isNaN(b.getTime()))return a.toLocaleDateString('da-DK',opts)+' – '+b.toLocaleDateString('da-DK',opts);return a&&!isNaN(a.getTime())?a.toLocaleDateString('da-DK',opts):'Dato afventer';}
+ var html='<h3>Alle kommende kampe</h3><div class="aliga-europa-detail-sub">UEFA Women’s Europa Cup · danske klubber er fremhævet</div>';
+ if(upcoming.length){
+  var lastRound=null;
+  upcoming.forEach(function(m){
+   var round=m.round||'Kommende kampe';
+   if(round!==lastRound){html+='<div class="aliga-europa-group-title">'+escapeEuropa(round)+'</div>';lastRound=round;}
+   var isDk=danish[m.homeId]||danish[m.awayId];
+   html+='<div class="aliga-europa-match'+(isDk?' danish':'')+'"><div class="aliga-europa-match-date">'+escapeEuropa(fmt(m.date))+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div></div><div class="aliga-europa-match-score">–</div></div>';
+  });
+ } else {
+  var seen={},pairs=[];
+  Object.keys(roundMap).forEach(function(id){var p=roundMap[id];if(!p||!p.opponentId)return;var key=[id,String(p.opponentId)].sort().join('|');if(seen[key])return;seen[key]=true;pairs.push({id:id,p:p});});
+  if(pairs.length){
+   html+='<div class="aliga-europa-group-title">'+escapeEuropa(pairs[0].p.round||'Næste runde')+'</div>';
+   pairs.forEach(function(x){var btn=document.querySelector('.aliga-europa-club[data-team-id="'+String(x.id).replace(/["\\]/g,'')+'"] .aliga-europa-club-name');var name=btn?btn.childNodes[0].textContent.trim():'';var isDk=danish[x.id]||danish[String(x.p.opponentId)];
+    html+='<div class="aliga-europa-match'+(isDk?' danish':'')+'"><div class="aliga-europa-match-date">'+escapeEuropa(fmtRange(x.p.from,x.p.to))+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(name)+' – '+escapeEuropa(x.p.opponent)+'</div><div class="aliga-europa-round">Udledt af turneringstræet · kamptidspunkt afventer UEFA</div></div><div class="aliga-europa-match-score">–</div></div>';});
+  } else html+='<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';
+ }
  detail.innerHTML=html;
 }
 function escapeEuropa(s){return String(s||'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
