@@ -983,7 +983,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
    </div>
    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:13px;font-size:12px;color:#64748b"><span><strong><?= count($clHoldTeams) ?></strong> deltagende klubber</span><span><strong><?= count(array_filter($clHoldTeams,function($t){return !empty($t['active']);})) ?></strong> fortsat med</span><span><strong><?= count($clHoldMatches) ?></strong> kampe i kampdata</span><?php if($clHoldMatchError): ?><span style="color:#b45309">Kampdata kunne ikke hentes</span><?php endif; ?></div>
    <div class="aliga-europa-layout">
-    <div class="aliga-europa-clubs"><div class="aliga-europa-section-title">Alle deltagende klubber · tilbageværende hold øverst</div>
+    <div class="aliga-europa-clubs"><button type="button" class="aliga-upcoming-all" id="aligaClUpcomingAll" onclick="showClUpcomingAll()">📅 Alle kommende kampe</button><div class="aliga-europa-section-title">Alle deltagende klubber · tilbageværende hold øverst</div>
      <?php foreach($clHoldTeams as $team): $isActive=!empty($team['active']); ?><button type="button" class="aliga-europa-club <?= ($team['countryCode']??'')==='DEN'?'denmark':'' ?>" data-cl-team-id="<?= htmlspecialchars($team['id'],ENT_QUOTES,'UTF-8') ?>" onclick="showClTeam(this)"><?php if($team['logo']!==''): ?><img src="<?= htmlspecialchars($team['logo'],ENT_QUOTES,'UTF-8') ?>" alt=""><?php endif; ?><span class="aliga-europa-club-name"><?= htmlspecialchars($team['name'],ENT_QUOTES,'UTF-8') ?><small><?= htmlspecialchars($team['country'],ENT_QUOTES,'UTF-8') ?></small></span><span class="aliga-europa-status <?= $isActive?'active':($team['progress']!=='Status afventer'?'out':'') ?>"><?= htmlspecialchars($team['progress'],ENT_QUOTES,'UTF-8') ?></span></button><?php endforeach; ?>
     </div>
     <div class="aliga-europa-detail" id="aligaClTeamDetail"><div class="aliga-no-data">Vælg en klub for at se dens tidligere og kommende kampe.</div></div>
@@ -1071,12 +1071,38 @@ function showAligaView(view){
  if(view==='bracket')renderEuropaBracket();
 }
 
+// Viser alle kommende Champions League-kampe i detaljefeltet, grupperet pr. runde.
+function showClUpcomingAll(){
+ var detail=document.getElementById('aligaClTeamDetail'),dataEl=document.getElementById('aligaClHoldMatchesData');
+ if(!detail||!dataEl)return;
+ document.querySelectorAll('.aliga-europa-club[data-cl-team-id]').forEach(function(b){b.classList.remove('selected');});
+ var allBtn=document.getElementById('aligaClUpcomingAll');if(allBtn)allBtn.classList.add('selected');
+ var matches=[];try{matches=JSON.parse(dataEl.textContent||'[]');}catch(e){}
+ var danish={};document.querySelectorAll('.aliga-europa-club.denmark[data-cl-team-id]').forEach(function(b){danish[b.getAttribute('data-cl-team-id')]=true;});
+ var now=new Date();
+ var upcoming=matches.filter(function(m){var played=['FINISHED','AWARDED','ABANDONED'].indexOf(m.status)!==-1||(m.homeScore!==null&&m.awayScore!==null&&m.date&&new Date(m.date)<now);return !played;});
+ upcoming.sort(function(a,b){return String(a.date||'').localeCompare(String(b.date||''));});
+ var opts={day:'2-digit',month:'2-digit',year:'numeric'};
+ function fmt(v){var d=v?new Date(v):null;return d&&!isNaN(d.getTime())?d.toLocaleDateString('da-DK',opts)+' · '+d.toLocaleTimeString('da-DK',{hour:'2-digit',minute:'2-digit'}):'Dato afventer';}
+ var html='<h3>Alle kommende kampe</h3><div class="aliga-europa-detail-sub">UEFA Women’s Champions League 2026/27 · danske klubber er fremhævet</div>';
+ if(upcoming.length){
+  var lastRound=null;
+  upcoming.forEach(function(m){
+   var round=m.round||'Kommende kampe';
+   if(round!==lastRound){html+='<div class="aliga-europa-group-title">'+escapeEuropa(round)+'</div>';lastRound=round;}
+   var isDk=danish[m.homeId]||danish[m.awayId];
+   html+='<div class="aliga-europa-match'+(isDk?' danish':'')+'"><div class="aliga-europa-match-date">'+escapeEuropa(fmt(m.date))+'</div><div><div class="aliga-europa-match-teams">'+escapeEuropa(m.home)+' – '+escapeEuropa(m.away)+'</div></div><div class="aliga-europa-match-score">–</div></div>';
+  });
+ } else html+='<div class="aliga-europa-empty">Ingen kommende kampe offentliggjort endnu.</div>';
+ detail.innerHTML=html;
+}
 function showClTeamById(id){
  var button=document.querySelector('.aliga-europa-club[data-cl-team-id="'+String(id).replace(/["\\]/g,'')+'"]');
  if(button)showClTeam(button);
 }
 function showClTeam(button){
  var id=button.getAttribute('data-cl-team-id');
+ var allBtn=document.getElementById('aligaClUpcomingAll');if(allBtn)allBtn.classList.remove('selected');
  document.querySelectorAll('.aliga-europa-club[data-cl-team-id]').forEach(function(b){b.classList.toggle('selected',b===button);});
  var dataEl=document.getElementById('aligaClHoldMatchesData'),detail=document.getElementById('aligaClTeamDetail');
  if(!dataEl||!detail)return;
