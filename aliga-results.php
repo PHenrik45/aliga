@@ -33,12 +33,22 @@ function boldTeamName($team) { return isset($team['name']) ? (string)$team['name
 
 // Databasekonfiguration og administration af LivescoreIDs.
 $config=is_file(__DIR__.'/config.php')?require __DIR__.'/config.php':[];
-$liveIds=[]; $liveIdsError=''; $pdo=null; $actualTable=(string)($config['tables']['LivescoreIDs']??'');
+$liveIds=[]; $liveIdsError=''; $pdo=null; $liveAdminAllowed=false;
+// REMOTE_ADDR bruges bevidst frem for X-Forwarded-For, som klienten selv kan forfalske.
+$clientIp=trim((string)($_SERVER['REMOTE_ADDR']??'')); $actualTable=(string)($config['tables']['LivescoreIDs']??'');
 if (!empty($config['db']) && $actualTable!=='' && preg_match('/^[A-Za-z0-9_]+$/',$actualTable)) {
  try {
   $db=$config['db']; $pdo=new PDO('mysql:host='.$db['host'].';dbname='.$db['database'].';charset='.($db['charset']??'utf8mb4'),$db['user'],$db['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
+  // Kun godkendte IP'er (tabellen med synonymet 'IP' i config.php) må administrere livescore-turneringer.
+  $ipTable=(string)($config['tables']['IP']??'');
+  if($ipTable!=='' && preg_match('/^[A-Za-z0-9_]+$/',$ipTable) && $clientIp!=='') {
+   // En fejl i IP-opslaget giver blot ingen adgang og må ikke stoppe livescoren.
+   try { $q=$pdo->prepare("SELECT 1 FROM `{$ipTable}` WHERE TRIM(IP)=? LIMIT 1"); $q->execute([$clientIp]); $liveAdminAllowed=(bool)$q->fetchColumn(); }
+   catch(Throwable $e) { $liveAdminAllowed=false; }
+  }
   $loadIds=function() use($pdo,$actualTable){return $pdo->query("SELECT ID,TurneringsID,GruppeID,StageID,Turnering,Beskrivelse FROM `{$actualTable}` ORDER BY ID DESC")->fetchAll();};
   if($_SERVER['REQUEST_METHOD']==='POST' && isset($_POST['live_ids_action'])) {
+   if(!$liveAdminAllowed){http_response_code(403);exit('Din IP-adresse har ikke adgang til at ændre livescore-turneringer.');}
    $action=(string)$_POST['live_ids_action']; $id=(int)($_POST['ID']??0);
    if($action==='delete'){$q=$pdo->prepare("DELETE FROM `{$actualTable}` WHERE ID=?");$q->execute([$id]);}
    else {
@@ -891,7 +901,8 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
  </div>
  <div class="aliga-view" id="aligaViewLive">
   <div class="aliga-results-header"><h2>Livescore</h2><span style="font-size:11px;color:#888"><?= htmlspecialchars($boldDisplayDate,ENT_QUOTES,'UTF-8') ?> · opdateres automatisk hvert minut</span></div>
-  <div class="aliga-live-tools"><span class="aliga-live-refresh-note">Sidst hentet: <?= htmlspecialchars($boldNow->format('H:i:s'),ENT_QUOTES,'UTF-8') ?></span><button type="button" class="aliga-live-all-toggle" onclick="toggleAllLiveScores()" aria-expanded="false" aria-controls="aligaAllLiveScores" title="Vis samtlige kampe og ID'er (i dag) · <?= count($allLiveMatches) ?> kampe" aria-label="Vis samtlige kampe og ID'er (i dag)"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg></button></div>
+  <div class="aliga-live-tools"><span class="aliga-live-refresh-note">Sidst hentet: <?= htmlspecialchars($boldNow->format('H:i:s'),ENT_QUOTES,'UTF-8') ?></span><?php if($liveAdminAllowed): ?><button type="button" class="aliga-live-all-toggle" onclick="toggleAllLiveScores()" aria-expanded="false" aria-controls="aligaAllLiveScores" title="Vis samtlige kampe og ID'er (i dag) · <?= count($allLiveMatches) ?> kampe" aria-label="Vis samtlige kampe og ID'er (i dag)"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg></button><?php endif; ?></div>
+  <?php if($liveAdminAllowed): ?>
   <div id="aligaAllLiveScores" class="aliga-all-live-scores" hidden>
   <div class="aliga-live-admin"><details class="aliga-live-admin-details"><summary>Administrér gemte turneringer og ID'er (<?= count($liveIds) ?>)</summary>
   <?php if($liveIdsError!==''): ?><div class="aliga-no-data">Database: <?= htmlspecialchars($liveIdsError,ENT_QUOTES,'UTF-8') ?></div><?php else: ?>
@@ -912,6 +923,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
    <?php foreach($allLiveMatches as $allGame): $allStatus=$allGame['status']==='inprogress'?'live':($allGame['status']==='finished'?'finished':'upcoming'); $allTournamentKey=$allGame['tournamentId']!==''?$allGame['tournamentId']:($allGame['tournament']?:'Ukendt turnering'); ?><tr data-status="<?= $allStatus ?>" data-tournament="<?= htmlspecialchars($allTournamentKey,ENT_QUOTES,'UTF-8') ?>"><td><?= htmlspecialchars($allGame['home'].' – '.$allGame['away'],ENT_QUOTES,'UTF-8') ?></td><td><?= ($allGame['homeScore']!==null&&$allGame['awayScore']!==null)?(int)$allGame['homeScore'].' - '.(int)$allGame['awayScore']:htmlspecialchars($allGame['status']?:'–',ENT_QUOTES,'UTF-8') ?></td><td><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'Turnering')"><?= htmlspecialchars($allGame['tournament']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'TurneringsID')"><?= htmlspecialchars($allGame['tournamentId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td><?= htmlspecialchars($allGame['group']?:$allGame['stage']?:$allGame['round']?:'–',ENT_QUOTES,'UTF-8') ?></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'GruppeID')"><?= htmlspecialchars($allGame['groupId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><button type="button" class="aliga-id-add" onclick="addLiveId(<?= (int)$allGame['tournamentId'] ?>,<?= (int)$allGame['groupId'] ?>,<?= (int)$allGame['stageId'] ?>,<?= htmlspecialchars(json_encode($allGame['tournament'],JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT),ENT_QUOTES,'UTF-8') ?>,'StageID')"><?= htmlspecialchars($allGame['stageId']?:'–',ENT_QUOTES,'UTF-8') ?> +</button></td><td class="aliga-id-cell"><?= htmlspecialchars($allGame['matchId']?:'–',ENT_QUOTES,'UTF-8') ?></td></tr><?php endforeach; ?>
    </tbody></table></div><?php endif; ?>
   </div>
+  <?php endif; ?>
   <?php if($liveScoreError): ?><div class="aliga-no-data">Kunne ikke hente livescore fra Bold.dk.</div>
   <?php elseif(!$liveMatches): ?><div class="aliga-no-data">Der er ingen A-Liga-kampe i dag.</div>
   <?php else: ?><div class="aliga-live-list">
@@ -923,7 +935,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
     </div>
    <?php endforeach; ?>
   </div><?php endif; ?>
-  <form method="post" id="aligaAddLiveIdForm" hidden><input type="hidden" name="live_ids_action" value="add"><input type="hidden" name="TurneringsID"><input type="hidden" name="GruppeID"><input type="hidden" name="StageID"><input type="hidden" name="Turnering"><input type="hidden" name="Beskrivelse"></form>
+  <?php if($liveAdminAllowed): ?><form method="post" id="aligaAddLiveIdForm" hidden><input type="hidden" name="live_ids_action" value="add"><input type="hidden" name="TurneringsID"><input type="hidden" name="GruppeID"><input type="hidden" name="StageID"><input type="hidden" name="Turnering"><input type="hidden" name="Beskrivelse"></form><?php endif; ?>
  </div>
  <div class="aliga-view" id="aligaViewStandings"><div class="aliga-standings"><h2><?= htmlspecialchars($leagueTitle,ENT_QUOTES,'UTF-8') ?></h2>
  <?php if($standingsHtml===false): ?><div class="aliga-no-data">Kunne ikke hente stillingen fra A-Ligaens hjemmeside.</div><?php elseif(!$clubs): ?><div class="aliga-no-data">Der blev ikke fundet nogen hold i stillingen.</div><?php else: ?>
