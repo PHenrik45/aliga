@@ -34,7 +34,7 @@ function aligaFetchUefaDirect($url) {
 const ALIGA_CACHE_STALE_MAX=604800;   // 7 dage
 const ALIGA_CACHE_MIN_FORCE=60;       // sekunder
 $GLOBALS['aligaCacheForce']=false;    // false | 'user' | 'admin' – sættes efter IP-tjek
-$GLOBALS['aligaCacheStale']=[];       // kilde => tidspunkt for den gemte kopi, der blev brugt
+$GLOBALS['aligaCacheTimes']=[];       // kildenøgle => ['time'=>ældste anvendte data, 'stale'=>bool]
 function aligaCacheTtl($url) {
     $host=strtolower((string)parse_url($url,PHP_URL_HOST));
     if(strpos($host,'bold.dk')!==false) return 60;
@@ -44,13 +44,23 @@ function aligaCacheTtl($url) {
     if($host==='comp.uefa.com') return 21600;          // ranglister og deltagende hold
     return 600;                                        // UEFA-kampe og -stilling m.m.
 }
-function aligaCacheSource($url) {
-    $host=strtolower((string)parse_url($url,PHP_URL_HOST));
-    if(strpos($host,'bold.dk')!==false) return 'Bold.dk';
-    if(strpos($host,'a-liga.dk')!==false) return 'A-Ligaen';
-    if(strpos($host,'dbu.dk')!==false) return 'DBU';
-    if(strpos($host,'uefa.com')!==false) return 'UEFA';
+// Kildenøgle til visning af dataalder. UEFA er delt op, så ranglister (6 t) ikke
+// får kampsiderne til at se forældede ud.
+function aligaCacheKey($url) {
+    $host=strtolower((string)parse_url($url,PHP_URL_HOST)); $path=(string)parse_url($url,PHP_URL_PATH);
+    if(strpos($host,'bold.dk')!==false) return 'bold';
+    if(strpos($host,'a-liga.dk')!==false) return strpos($path,'stilling')!==false?'aligaStandings':'aligaMatches';
+    if(strpos($host,'dbu.dk')!==false) return 'dbu';
+    if($host==='comp.uefa.com' && strpos($path,'coefficients')!==false) return 'uefaRank';
+    if($host==='comp.uefa.com' || $host==='fsp-draw-service.uefa.com') return 'uefaTeams';
+    if(strpos($host,'uefa.com')!==false) return 'uefaMatches';
     return $host;
+}
+// Husk, hvor gamle de anvendte data er (den ældste kopi pr. kilde tæller).
+function aligaCacheRecord($url,$time,$stale=false) {
+    $key=aligaCacheKey($url); $cur=$GLOBALS['aligaCacheTimes'][$key]??null;
+    if($cur===null || $time<$cur['time']) $GLOBALS['aligaCacheTimes'][$key]=['time'=>$time,'stale'=>$stale||($cur['stale']??false)];
+    elseif($stale) $GLOBALS['aligaCacheTimes'][$key]['stale']=true;
 }
 function aligaCacheDir() {
     static $dir=null; if($dir!==null) return $dir;
@@ -65,31 +75,29 @@ function aligaCacheDir() {
 }
 function aligaCached($url,$fetcher) {
     $dir=aligaCacheDir();
-    if($dir===false) return $fetcher($url);            // ingen skriveadgang: hent direkte som før
+    if($dir===false) { $body=$fetcher($url); if($body!==false) aligaCacheRecord($url,time()); return $body; } // ingen skriveadgang: hent direkte
     $file=$dir.'/'.sha1($url).'.cache';
     clearstatcache(true,$file);
     $mtime=is_file($file)?filemtime($file):0;
     $age=$mtime?time()-$mtime:PHP_INT_MAX;
     $force=$GLOBALS['aligaCacheForce'];
     $wantFresh=$age>=aligaCacheTtl($url) || $force==='admin' || ($force==='user' && $age>=ALIGA_CACHE_MIN_FORCE);
-    if(!$wantFresh) { $body=@file_get_contents($file); if($body!==false) return $body; }
+    if(!$wantFresh) { $body=@file_get_contents($file); if($body!==false) { aligaCacheRecord($url,$mtime); return $body; } }
     // Kun én anmodning henter ad gangen; de øvrige bruger den eksisterende kopi imens.
     $lock=@fopen($file.'.lock','c');
     if($lock && !flock($lock,LOCK_EX|LOCK_NB)) {
         fclose($lock);
-        if($mtime) { $body=@file_get_contents($file); if($body!==false) return $body; }
-        return $fetcher($url);
+        if($mtime) { $body=@file_get_contents($file); if($body!==false) { aligaCacheRecord($url,$mtime); return $body; } }
+        $body=$fetcher($url); if($body!==false) aligaCacheRecord($url,time()); return $body;
     }
     $body=$fetcher($url);
     if($body!==false) {
         $tmp=$file.'.'.getmypid().'.tmp';
         if(@file_put_contents($tmp,$body)!==false) @rename($tmp,$file); else @unlink($tmp);
+        aligaCacheRecord($url,time());
     } elseif($mtime && $age<ALIGA_CACHE_STALE_MAX) {
         $body=@file_get_contents($file);
-        if($body!==false) {
-            $src=aligaCacheSource($url);
-            if(!isset($GLOBALS['aligaCacheStale'][$src]) || $mtime<$GLOBALS['aligaCacheStale'][$src]) $GLOBALS['aligaCacheStale'][$src]=$mtime;
-        }
+        if($body!==false) aligaCacheRecord($url,$mtime,true);
     }
     if($lock) { flock($lock,LOCK_UN); fclose($lock); }
     return $body;
@@ -954,13 +962,22 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
 
 .aliga-comp-badges{display:inline-flex;gap:3px;flex:0 0 auto}.aliga-comp-badge{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;box-sizing:border-box;border:1px solid #17314b;border-radius:3px;font-size:9px;font-weight:800;line-height:1;color:#17314b;background:#fff;cursor:default}.aliga-comp-badge.out{border-color:#d3d9e0;color:#b4bdc7;background:transparent}
 .aliga-upcoming-all{display:block;width:100%;box-sizing:border-box;margin:0 0 10px;padding:8px 10px;border:1px solid #cbd9e8;border-radius:7px;background:#f4f8fc;color:#17314b;font-size:12px;font-weight:700;text-align:left;cursor:pointer}.aliga-upcoming-all:hover{background:#eaf1f8}.aliga-upcoming-all.selected{background:#fff0f3;border-color:#efb5c5;color:#9f2347}.aliga-europa-match.danish .aliga-europa-match-teams{color:#9f2347}
-.aliga-stale-note{margin:-6px 0 12px;padding:7px 12px;border-radius:8px;background:rgba(255,193,7,.14);border:1px solid rgba(255,193,7,.35);color:#ffe08a;font-size:11px}
+.aliga-data-age{margin:-8px 2px 12px;font-size:11px;color:rgba(255,255,255,.62);text-align:right}.aliga-data-age:empty{display:none}.aliga-data-age .stale{color:#ffd166;font-weight:700}
 .aliga-team-filter{display:block;width:100%;box-sizing:border-box;margin:0 0 5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:7px;font-size:12px;color:#24364b;background:#fff}.aliga-team-filter:focus{outline:2px solid #cbd9e8;outline-offset:1px}.aliga-team-filter-count{font-size:10px;color:#8792a0;margin:0 2px 5px}.aliga-team-filter-empty{font-size:11px;color:#7b8794;padding:10px 4px}
 .aliga-live-admin{margin:0 0 12px;padding:12px;background:#f7f9fc;border:1px solid #e0e6ee;border-radius:9px}.aliga-live-admin h3{margin:4px 0 8px;font-size:13px}.aliga-live-admin p{font-size:11px;color:#687789;margin:10px 0 0}.aliga-id-edit{width:75px;max-width:100%;box-sizing:border-box;padding:5px;border:1px solid #ccd5df;border-radius:4px;font-size:11px}.aliga-name-edit{width:145px}.aliga-live-admin button,.aliga-id-add{border:0;border-radius:5px;padding:5px 7px;margin:2px;background:#e8eef6;color:#234365;cursor:pointer;font-size:10px}.aliga-live-admin button[value="delete"]{background:#f8e9e9;color:#9b3030}.aliga-id-add{padding:3px 5px;text-decoration:underline}</style>
 <div class="aliga-results">
  <div class="aliga-hero"><div><div class="aliga-hero-kicker">A-Liga · UEFA · Kvindefodbold</div><h1>Dansk kvindefodbold</h1><p>Resultater, stillinger og europæiske ranglister samlet ét sted</p></div><div class="aliga-hero-mark" aria-hidden="true">⚽</div></div>
  <div class="aliga-nav"><button type="button" class="active" id="aligaTabMatches" onclick="showAligaView('matches')">Kampe</button><button type="button" id="aligaTabLive" onclick="showAligaView('live')">Livescore</button><button type="button" id="aligaTabStandings" onclick="showAligaView('standings')">Stilling</button><button type="button" id="aligaTabHold" onclick="showAligaView('hold')">Hold</button><button type="button" id="aligaTabCl" onclick="showAligaView('cl')">CL Grundspil</button><button type="button" id="aligaTabClTeams" onclick="showAligaView('clTeams')">CL Hold</button><button type="button" id="aligaTabPokal" onclick="showAligaView('pokal')">Pokal</button><button type="button" id="aligaTabBracket" onclick="showAligaView('bracket')">EL Kampe</button><button type="button" id="aligaTabEuropa" onclick="showAligaView('europa')">EL Hold</button><button type="button" id="aligaTabUefa" onclick="showAligaView('uefa')">UEFA ranking lande</button><button type="button" id="aligaTabUefaClubs" onclick="showAligaView('uefaClubs')">UEFA ranking klubber</button><button type="button" id="aligaTabLinks" onclick="showAligaView('links')">Links</button><button type="button" class="aliga-refresh" onclick="refreshAligaPage()" title="Hent de nyeste data">↻ Opdater</button></div>
- <?php if(!empty($GLOBALS['aligaCacheStale'])): ?><div class="aliga-stale-note">⚠ Kunne ikke hente nye data fra <?php $staleParts=[]; foreach($GLOBALS['aligaCacheStale'] as $src=>$ts) $staleParts[]=htmlspecialchars($src,ENT_QUOTES,'UTF-8').' (viser data fra '.(new DateTime('@'.$ts))->setTimezone(new DateTimeZone('Europe/Copenhagen'))->format('d.m \k\l. H:i').')'; echo implode(', ',$staleParts); ?>.</div><?php endif; ?>
+ <?php
+ // Tekst pr. kilde til linjen "Data fra …", der vises under menuen for den aktive fane.
+ $aligaAgeLabels=['aligaMatches'=>'A-Ligaen','aligaStandings'=>'A-Ligaen','bold'=>'Bold.dk','dbu'=>'DBU','uefaMatches'=>'UEFA','uefaRank'=>'UEFA','uefaTeams'=>'UEFA'];
+ $aligaAgeToday=(new DateTime('now',new DateTimeZone('Europe/Copenhagen')))->format('Y-m-d'); $aligaAgeData=[];
+ foreach($GLOBALS['aligaCacheTimes'] as $key=>$info) {
+  $dt=(new DateTime('@'.$info['time']))->setTimezone(new DateTimeZone('Europe/Copenhagen'));
+  $aligaAgeData[$key]=['label'=>$aligaAgeLabels[$key]??$key,'when'=>($dt->format('Y-m-d')===$aligaAgeToday?'':$dt->format('d.m').' ').'kl. '.$dt->format('H:i'),'stale'=>!empty($info['stale']),'ts'=>(int)$info['time']];
+ }
+ ?><div class="aliga-data-age" id="aligaDataAge" aria-live="polite"></div>
+ <script type="application/json" id="aligaDataAgeData"><?= json_encode($aligaAgeData,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?></script>
  <div class="aliga-view active" id="aligaViewMatches">
   <div class="aliga-results-header"><h2>Kampresultater</h2>
   <?php if ($rounds): ?>
@@ -979,7 +996,7 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
  </div>
  <div class="aliga-view" id="aligaViewLive">
   <div class="aliga-results-header"><h2>Livescore</h2><span style="font-size:11px;color:#888"><?= htmlspecialchars($boldDisplayDate,ENT_QUOTES,'UTF-8') ?> · opdateres automatisk hvert minut</span></div>
-  <div class="aliga-live-tools"><span class="aliga-live-refresh-note">Sidst hentet: <?= htmlspecialchars($boldNow->format('H:i:s'),ENT_QUOTES,'UTF-8') ?></span><?php if($liveAdminAllowed): ?><button type="button" class="aliga-live-all-toggle" onclick="toggleAllLiveScores()" aria-expanded="false" aria-controls="aligaAllLiveScores" title="Vis samtlige kampe og ID'er (i dag) · <?= count($allLiveMatches) ?> kampe" aria-label="Vis samtlige kampe og ID'er (i dag)"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg></button><?php endif; ?></div>
+  <div class="aliga-live-tools"><span class="aliga-live-refresh-note">Data fra Bold.dk: <?= htmlspecialchars(isset($GLOBALS['aligaCacheTimes']['bold'])?(new DateTime('@'.$GLOBALS['aligaCacheTimes']['bold']['time']))->setTimezone(new DateTimeZone('Europe/Copenhagen'))->format('H:i:s'):'–',ENT_QUOTES,'UTF-8') ?></span><?php if($liveAdminAllowed): ?><button type="button" class="aliga-live-all-toggle" onclick="toggleAllLiveScores()" aria-expanded="false" aria-controls="aligaAllLiveScores" title="Vis samtlige kampe og ID'er (i dag) · <?= count($allLiveMatches) ?> kampe" aria-label="Vis samtlige kampe og ID'er (i dag)"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg></button><?php endif; ?></div>
   <?php if($liveAdminAllowed): ?>
   <div id="aligaAllLiveScores" class="aliga-all-live-scores" hidden>
   <div class="aliga-live-admin"><details class="aliga-live-admin-details"><summary>Administrér gemte turneringer og ID'er (<?= count($liveIds) ?>)</summary>
@@ -1154,8 +1171,20 @@ usort($aligaTeamMatches,function($a,$b){return strcmp($a['date'].' '.$a['time'],
 var aligaViews=['matches','live','standings','cl','clTeams','pokal','hold','uefa','uefaClubs','europa','bracket','links'];
 function addLiveId(tid,gid,sid,name,description){var f=document.getElementById('aligaAddLiveIdForm');if(!f)return;var selected=description||'TurneringsID';f.elements['TurneringsID'].value=selected==='TurneringsID'?(parseInt(tid,10)||-1):-1;f.elements['GruppeID'].value=selected==='GruppeID'?(parseInt(gid,10)||-1):-1;f.elements['StageID'].value=selected==='StageID'?(parseInt(sid,10)||-1):-1;f.elements['Turnering'].value=selected==='Turnering'?(name||''):'';f.elements['Beskrivelse'].value=selected==='TurneringsID'?(name||'TurneringsID'):selected==='Turnering'?(name||'Turnering'):selected;f.submit();}
 
+// Hvilke kilder hver fane bygger på – bruges til linjen "Data fra …".
+var aligaViewSources={matches:['aligaMatches'],live:['bold'],standings:['aligaStandings'],hold:['aligaMatches','aligaStandings','dbu','uefaMatches'],cl:['uefaMatches'],clTeams:['uefaMatches'],pokal:['dbu'],bracket:['uefaMatches'],europa:['uefaMatches'],uefa:['uefaRank'],uefaClubs:['uefaRank'],links:[]};
+function updateAligaDataAge(view){
+ var el=document.getElementById('aligaDataAge'),dataEl=document.getElementById('aligaDataAgeData');if(!el||!dataEl)return;
+ var data={};try{data=JSON.parse(dataEl.textContent||'{}');}catch(e){}
+ // Kilder med samme navn (fx A-Ligaens kampe og stilling) slås sammen; den ældste vises.
+ var byLabel={},order=[];
+ (aligaViewSources[view]||[]).forEach(function(k){var d=data[k];if(!d)return;var cur=byLabel[d.label];if(!cur){order.push(d.label);byLabel[d.label]={label:d.label,when:d.when,ts:d.ts,stale:d.stale};}else{if(d.ts<cur.ts){cur.ts=d.ts;cur.when=d.when;}cur.stale=cur.stale||d.stale;}});
+ var parts=order.map(function(l){var d=byLabel[l];return d.stale?'<span class="stale" title="Kilden kunne ikke kontaktes – viser senest gemte data">⚠ '+escapeEuropa(d.label)+' '+escapeEuropa(d.when)+' (kunne ikke opdateres)</span>':escapeEuropa(d.label)+' '+escapeEuropa(d.when);});
+ el.innerHTML=parts.length?'Data fra '+parts.join(' · '):'';
+}
 function showAligaView(view){
  if(aligaViews.indexOf(view)===-1)view='matches';
+ updateAligaDataAge(view);
  aligaViews.forEach(function(v){var el=document.getElementById('aligaView'+v.charAt(0).toUpperCase()+v.slice(1));var tab=document.getElementById('aligaTab'+v.charAt(0).toUpperCase()+v.slice(1));if(el)el.classList.toggle('active',view===v);if(tab)tab.classList.toggle('active',view===v);});
  try{sessionStorage.setItem('aligaActiveView',view);}catch(e){}
  if(view==='bracket')renderEuropaBracket();
@@ -1405,6 +1434,7 @@ function getAligaActiveView(){
  for(var i=0;i<aligaViews.length;i++){var el=document.getElementById('aligaView'+aligaViews[i].charAt(0).toUpperCase()+aligaViews[i].slice(1));if(el&&el.classList.contains('active'))return aligaViews[i];}
  return 'matches';
 }
+updateAligaDataAge(getAligaActiveView());
 try{var savedAligaView=sessionStorage.getItem('aligaActiveView');if(savedAligaView&&aligaViews.indexOf(savedAligaView)!==-1)showAligaView(savedAligaView);}catch(e){}
 // Opdater kun livescorevisningen automatisk, så brugerens øvrige faner ikke afbrydes.
 // Ikke mens administrationspanelet er åbent, så indtastninger ikke går tabt.
