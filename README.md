@@ -8,6 +8,7 @@ PHP-side der samler resultater, stillinger, livescore og UEFA-data for dansk kvi
 |---|---|
 | `index.php` | Indgang – inkluderer `aliga-results.php` |
 | `aliga-results.php` | Henter data (A-Liga, Bold.dk, UEFA, DBU) og viser fanerne |
+| `aliga-historik.php` | Danske mestre og pokalvindere gennem tiden (Statistik-fanen). Tilføj en række, når en sæson eller finale er afgjort |
 | `config.example.php` | Skabelon til `config.php` (ligger kun på serveren) |
 
 ## Konfiguration
