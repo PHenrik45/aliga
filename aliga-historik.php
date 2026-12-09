@@ -98,4 +98,18 @@ return [
         ['2025', 'Fortuna Hjørring', '1–0', 'FC Nordsjælland'],
         ['2026', 'HB Køge', '4–1', 'FC Nordsjælland'],
     ],
+    // [sæson, [slutplacering 1, 2, 3, ...]] – mesterskabsspil (1-6) efterfulgt af de øvrige hold i grundspillet.
+    // 2022-23: kun top 3 kendes.
+    'placeringer' => [
+        ['2016–17', ['Brøndby IF', 'Fortuna Hjørring', 'AGF', 'Kolding IF', 'Ballerup-Skovlunde', 'Vejle BK', 'OB Q', 'Esbjerg fB']],
+        ['2017–18', ['Fortuna Hjørring', 'Brøndby IF', 'Kolding IF', 'Ballerup-Skovlunde', 'AGF', 'OB Q', 'Vejle BK', 'Varde IF']],
+        ['2018–19', ['Brøndby IF', 'Fortuna Hjørring', 'AGF', 'Ballerup-Skovlunde', 'Kolding IF', 'FC Thy-Thisted Q', 'OB Q', 'B.93']],
+        ['2019–20', ['Fortuna Hjørring', 'Brøndby IF', 'FC Nordsjælland', 'FC Thy-Thisted Q', 'Kolding IF', 'AGF', 'OB Q', 'Ballerup-Skovlunde']],
+        ['2020–21', ['HB Køge', 'Brøndby IF', 'Fortuna Hjørring', 'Kolding IF', 'FC Nordsjælland', 'FC Thy-Thisted Q', 'AGF', 'AaB']],
+        ['2021–22', ['HB Køge', 'Fortuna Hjørring', 'Brøndby IF', 'FC Nordsjælland', 'FC Thy-Thisted Q', 'Kolding IF', 'AGF', 'AaB']],
+        ['2022–23', ['HB Køge', 'Brøndby IF', 'Fortuna Hjørring']],
+        ['2023–24', ['FC Nordsjælland', 'Brøndby IF', 'HB Køge', 'Fortuna Hjørring', 'AGF', 'Kolding IF', 'FC Thy-Thisted Q', 'AaB']],
+        ['2024–25', ['Fortuna Hjørring', 'FC Nordsjælland', 'HB Køge', 'Brøndby IF', 'OB Q', 'AGF', 'B.93', 'Kolding IF']],
+        ['2025–26', ['HB Køge', 'Brøndby IF', 'Fortuna Hjørring', 'FC Nordsjælland', 'AGF', 'Kolding IF', 'FC Midtjylland', 'OB Q']],
+    ],
 ];
