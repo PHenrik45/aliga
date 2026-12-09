@@ -561,8 +561,8 @@ function aligaSquad($clubId) {
             $d=aligaParseWikiPlayer($arts[$t]['text'],$lang); if(!$d['infobox']) continue;
             // Samme navn kan være en anden person: artiklen skal nævne klubben, eller fødselsdatoen skal passe med A-Ligaens.
             $known=aligaBirthIso($players[$i]['info']['Født']??'');
-            $club=false; foreach($keywords as $k) if(mb_stripos($arts[$t]['text'],$k,0,'UTF-8')!==false) { $club=true; break; }
-            if(!$club && !($known!=='' && $known===$d['birth'])) continue;
+            $mentions=false; foreach($keywords as $k) if(mb_stripos($arts[$t]['text'],$k,0,'UTF-8')!==false) { $mentions=true; break; }
+            if(!$mentions && !($known!=='' && $known===$d['birth'])) continue;
             $apply($players[$i],$d,$lang,$arts[$t]['title']); $langCount[$lang]=($langCount[$lang]??0)+1; unset($pending[$i]); break;
         }
     }
