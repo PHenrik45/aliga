@@ -42,6 +42,7 @@ function aligaCacheTtl($url) {
         if(strpos($path,'/spiller/')!==false || strpos($path,'/klub/')!==false) return 86400; // trup og spillerprofiler: 1 døgn
         return strpos($path,'/kamp/')!==false?21600:600; } // kampsider: 6 timer
     if(strpos($host,'dbu.dk')!==false) return 1800;
+    if(strpos($host,'wikipedia.org')!==false) return 86400;               // trupper på Wikipedia: 1 døgn
     if($host==='fsp-draw-service.uefa.com') return 21600;
     if($host==='comp.uefa.com') return 21600;          // ranglister og deltagende hold
     return 600;                                        // UEFA-kampe og -stilling m.m.
@@ -144,6 +145,86 @@ function boldAbs($href) { return strpos($href,'http')===0 ? $href : 'https://bol
 function boldTeamName($team) { return isset($team['name']) ? (string)$team['name'] : ''; }
 
 // Databasekonfiguration og administration af LivescoreIDs.
+// Wikipedia (en) som supplerende kilde til trupperne: nummer, position, nationalitet, anfører og udlejede.
+// Nøgle: A-Ligaens clubid. Tilføj en linje her, hvis et nyt hold rykker op.
+function aligaWikiTitles() {
+    return ['1066'=>'HB Køge (women)','1008'=>'FC Nordsjælland (women)','981'=>'Brøndby IF (women)','47'=>'Fortuna Hjørring',
+            '431'=>'AGF Fodbold (women)','380'=>'FC Midtjylland (women)','567'=>'Kolding IF Women','3938'=>'Odense Boldklub Q',
+            '1547'=>'F.C. Copenhagen (women)','423'=>'ASA Fodbold (women)'];
+}
+function aligaFetchWikiDirect($url) {
+    $ch=curl_init($url);
+    curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_CONNECTTIMEOUT=>10,CURLOPT_TIMEOUT=>30,CURLOPT_USERAGENT=>'aliga-results/1.0 (dansk kvindefodbold-oversigt)']);
+    $body=curl_exec($ch); $status=curl_getinfo($ch,CURLINFO_HTTP_CODE); curl_close($ch);
+    return ($body!==false && $status==200 && strpos($body,'{{')!==false) ? $body : false;
+}
+function aligaWikiNat($code) {
+    $m=['DEN'=>'Dansker','SWE'=>'Svensker','NOR'=>'Nordmand','ISL'=>'Islænding','FAR'=>'Færing','FRO'=>'Færing','FIN'=>'Finne','GER'=>'Tysker','NED'=>'Hollænder','BEL'=>'Belgier',
+        'ENG'=>'Englænder','SCO'=>'Skotte','WAL'=>'Waliser','IRL'=>'Irer','NIR'=>'Nordirer','USA'=>'Amerikaner','CAN'=>'Canadier','MEX'=>'Mexicaner','JPN'=>'Japaner','KOR'=>'Sydkoreaner',
+        'CHN'=>'Kineser','AUS'=>'Australier','NZL'=>'Newzealænder','BRA'=>'Brasilianer','ARG'=>'Argentiner','COL'=>'Colombianer','CHI'=>'Chilener','JAM'=>'Jamaicaner','ESP'=>'Spanier',
+        'POR'=>'Portugiser','ITA'=>'Italiener','FRA'=>'Franskmand','SUI'=>'Schweizer','AUT'=>'Østriger','POL'=>'Polak','CZE'=>'Tjekke','SVK'=>'Slovak','HUN'=>'Ungarer','ROU'=>'Rumæner',
+        'SRB'=>'Serber','SER'=>'Serber','CRO'=>'Kroat','SVN'=>'Slovener','ALB'=>'Albaner','GRE'=>'Græker','TUR'=>'Tyrker','UKR'=>'Ukrainer','EST'=>'Estlænder','LVA'=>'Lette','LTU'=>'Litauer',
+        'ISR'=>'Israeler','CIV'=>'Ivorianer','NGA'=>'Nigerianer','GHA'=>'Ghaneser','RSA'=>'Sydafrikaner','SAF'=>'Sydafrikaner','EGY'=>'Egypter','UGA'=>'Ugander','KEN'=>'Kenyaner',
+        'ZAM'=>'Zambier','MWI'=>'Malawier','CMR'=>'Camerounier','SEN'=>'Senegaleser','MAR'=>'Marokkaner','TUN'=>'Tunesier','PHI'=>'Filippiner','THA'=>'Thailænder','HAI'=>'Haitianer'];
+    return $m[strtoupper($code)]??strtoupper($code);
+}
+function aligaNameTokens($name) {
+    $n=mb_strtolower(trim((string)$name),'UTF-8');
+    $n=strtr($n,['æ'=>'ae','ø'=>'oe','å'=>'aa','ß'=>'ss','ð'=>'d','þ'=>'th','ł'=>'l']);
+    if(class_exists('Normalizer')) $n=preg_replace('/\p{Mn}/u','',Normalizer::normalize($n,Normalizer::FORM_D));
+    else $n=strtr($n,['á'=>'a','à'=>'a','ä'=>'a','â'=>'a','é'=>'e','è'=>'e','ë'=>'e','í'=>'i','ï'=>'i','ó'=>'o','ö'=>'o','ô'=>'o','ú'=>'u','ü'=>'u','ý'=>'y','ñ'=>'n','ç'=>'c','š'=>'s','ž'=>'z','č'=>'c','ć'=>'c','ś'=>'s','ń'=>'n','ę'=>'e','ą'=>'a']);
+    preg_match_all('/[a-z]+/',$n,$m); return $m[0];
+}
+// Spillere fra klubbens Wikipedia-side: [['number','name','nat','pos','loan','note']], plus datoen for seneste opdatering.
+function aligaWikiSquad($clubId) {
+    $titles=aligaWikiTitles(); if(!isset($titles[$clubId])) return null;
+    $url='https://en.wikipedia.org/w/index.php?title='.rawurlencode(str_replace(' ','_',$titles[$clubId])).'&action=raw';
+    $raw=aligaCached($url,'aligaFetchWikiDirect'); if($raw===false) return null;
+    $players=[]; $heading=''; $seen=[];
+    foreach(preg_split('/\R/',$raw) as $line) {
+        if(preg_match('/^(=+)\s*(.*?)\s*\1\s*$/',$line,$h)) { $heading=$h[2]; continue; }
+        if(!preg_match('/\{\{\s*fs player\s*\|(.*)\}\}/i',$line,$m)) continue;
+        $body=preg_replace('/\[\[(?:[^|\]]*\|)?([^\]]*)\]\]/u','$1',$m[1]);   // [[Mål|Tekst]] -> Tekst
+        $body=preg_replace('/\{\{[^{}]*\}\}/u','',$body);
+        $f=[]; foreach(explode('|',$body) as $part) if(strpos($part,'=')!==false) { [$k,$v]=explode('=',$part,2); $f[strtolower(trim($k))]=trim($v); }
+        if(empty($f['name'])) continue;
+        $other=$f['other']??''; $note='';
+        if(preg_match('/^vice/i',$other)) $note='Viceanfører'; elseif(preg_match('/^captain/i',$other)) $note='Anfører';
+        elseif(preg_match('/^on loan from (.+)/i',$other,$o)) $note='Lejet fra '.preg_replace('/\s*\((women|kvinder)\)/i','',$o[1]);
+        elseif(preg_match('/^at (.+)/i',$other,$o)) $note='Udlejet til '.preg_replace('/\s*\((women|kvinder)\)/i','',$o[1]);
+        $note=preg_replace('/\s+until\s+/i',' indtil ',$note);
+        $key=implode(' ',aligaNameTokens($f['name'])); if(isset($seen[$key])) continue; $seen[$key]=true; // samme spiller to gange
+        $players[]=['number'=>preg_replace('/\D/','',$f['no']??''),'name'=>$f['name'],'nat'=>$f['nat']??'','pos'=>strtoupper($f['pos']??''),'loan'=>stripos($heading,'loan')!==false,'note'=>$note];
+    }
+    $months=['January'=>'januar','February'=>'februar','March'=>'marts','April'=>'april','May'=>'maj','June'=>'juni','July'=>'juli','August'=>'august','September'=>'september','October'=>'oktober','November'=>'november','December'=>'december'];
+    foreach($players as &$pl) $pl['note']=preg_replace('/\b(\d{1,2}) /','$1. ',strtr($pl['note'],$months)); unset($pl);
+    $updated=preg_match('/\{\{\s*updated\s*\|\s*([^}|]+)/i',$raw,$u)?trim($u[1]):'';
+    if($updated!=='') $updated=strtr($updated,['January'=>'januar','February'=>'februar','March'=>'marts','April'=>'april','May'=>'maj','June'=>'juni','July'=>'juli','August'=>'august','September'=>'september','October'=>'oktober','November'=>'november','December'=>'december']);
+    $updated=preg_replace('/^(\d{1,2}) /','$1. ',$updated);
+    $page='https://en.wikipedia.org/wiki/'.rawurlencode(str_replace(' ','_',$titles[$clubId]));
+    return ['players'=>$players,'updated'=>$updated,'url'=>$page];
+}
+// Find den A-Liga-spiller, der svarer til et Wikipedia-navn (kun entydige match).
+function aligaMatchPlayer(array $w,array $aligaTokens) {
+    if(!$w) return null;
+    $wf=$w[0]; $wl=end($w); $ws=$w; sort($ws);
+    $rules=[
+        function($t) use ($w){ return $t===$w; },                                            // samme navn
+        function($t) use ($ws){ sort($t); return $t===$ws; },                               // omvendt navnefølge
+        function($t) use ($w,$wf){ return $t[0]===$wf && !array_diff($w,$t); },             // A-Ligaen har ekstra mellemnavne
+        function($t) use ($w,$wl){ return count($w)>1 && end($t)===$wl && !array_diff($w,$t); },
+        function($t) use ($wf,$wl){ return $t[0]===$wf && end($t)===$wl; },
+        function($t) use ($wf,$wl){ return $t[0]===$wf && levenshtein(end($t),$wl)<=1; },   // stavefejl i efternavn
+        function($t) use ($wf,$wl){ return end($t)===$wl && $t[0][0]===$wf[0] && levenshtein($t[0],$wf)<=2; }, // stavefejl i fornavn
+        function($t) use ($w,$wl){ return count($w)===1 && end($t)===$wl; },                // kun ét navn på Wikipedia
+    ];
+    foreach($rules as $rule) {
+        $hits=[]; foreach($aligaTokens as $i=>$t) if($t && $rule($t)) $hits[]=$i;
+        if(count($hits)===1) return $hits[0];
+        if(count($hits)>1) return null;
+    }
+    return null;
+}
 // Spillertrup for en A-Liga-klub som JSON: index.php?aligaSquad=<clubid>.
 // Henter klubsiden og alle spillersider (parallelt, cachet i et døgn) fra a-liga.dk.
 function aligaSquad($clubId) {
@@ -175,7 +256,30 @@ function aligaSquad($clubId) {
         }
     }
     unset($pl);
-    return ['clubId'=>$clubId,'url'=>$clubUrl,'players'=>$players];
+    // Supplér med Wikipedia: nummer, position og nationalitet, hvor A-Ligaen mangler dem, samt spillere der kun står der.
+    $wiki=aligaWikiSquad($clubId); $groups=['GK'=>'Keepere','DF'=>'Forsvar','MF'=>'Midtbane','FW'=>'Angreb'];
+    if($wiki) {
+        $tokens=array_map(function($p){return aligaNameTokens($p['name']);},$players);
+        foreach($wiki['players'] as $w) {
+            $i=aligaMatchPlayer(aligaNameTokens($w['name']),$tokens);
+            if($i===null) {
+                $players[]=['id'=>'','name'=>$w['name'],'number'=>$w['number'],'group'=>$w['loan']?'Udlejet':($groups[$w['pos']]??'Øvrige spillere'),'photo'=>'','url'=>$wiki['url'],
+                            'info'=>array_filter(['Nationalitet'=>$w['nat']!==''?aligaWikiNat($w['nat']):'']),'note'=>$w['note'],'wikiOnly'=>true];
+                continue;
+            }
+            $tokens[$i]=null; $pl=&$players[$i];
+            if($pl['number']==='') $pl['number']=$w['number'];
+            if($w['loan']) $pl['group']='Udlejet'; elseif(strpos($pl['group'],'Øvrige')===0 && isset($groups[$w['pos']])) $pl['group']=$groups[$w['pos']];
+            if(empty($pl['info']['Nationalitet']) && $w['nat']!=='') $pl['info']['Nationalitet']=aligaWikiNat($w['nat']);
+            if($w['note']!=='') $pl['note']=$w['note'];
+            unset($pl);
+        }
+    }
+    foreach($players as &$pl) $pl['info']=(object)$pl['info']; unset($pl);
+    // Faste gruppeorden og sortering efter trøjenummer.
+    $order=array_flip(['Keepere','Forsvar','Midtbane','Angreb','Øvrige spillere','Udlejet']);
+    usort($players,function($a,$b) use ($order){ return [$order[$a['group']]??4,$a['number']===''?999:(int)$a['number'],$a['name']]<=>[$order[$b['group']]??4,$b['number']===''?999:(int)$b['number'],$b['name']]; });
+    return ['clubId'=>$clubId,'url'=>$clubUrl,'players'=>$players,'wiki'=>$wiki?['url'=>$wiki['url'],'updated'=>$wiki['updated'],'count'=>count($wiki['players'])]:null];
 }
 if(isset($_GET['aligaSquad'])) {
     $squadId=preg_replace('/\D/','',(string)$_GET['aligaSquad']);
@@ -1095,6 +1199,7 @@ foreach($clubs as $club) {
     $info['topscorer']=null;
     foreach($statTopscorers as $ts) if((string)$ts['clubId']===$cid) { $info['topscorer']=['name'=>$ts['name'],'goals'=>$ts['goals'],'official'=>true]; break; }
     if(!$info['topscorer'] && !empty($infoScorers[$cid])) { $l=$infoScorers[$cid]; usort($l,function($a,$b){return [$b['goals'],$a['name']]<=>[$a['goals'],$b['name']];}); $info['topscorer']=['name'=>$l[0]['name'],'goals'=>$l[0]['goals'],'official'=>false]; }
+    $info['goals']=[]; foreach($infoScorers[$cid]??[] as $gp) if($gp['playerId']!=='') $info['goals'][$gp['playerId']]=$gp['goals'];
     $aligaHoldInfo[$key]=$info;
 }
 
@@ -1177,6 +1282,7 @@ foreach($clubs as $club) {
 .aliga-squad{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}.aliga-squad-player{display:flex;gap:10px;align-items:center;border:1px solid #e5e7eb;border-radius:6px;padding:7px;color:inherit;text-decoration:none}.aliga-squad-player:hover{border-color:#94a3b8;background:#f8fafc}
 .aliga-squad-photo{position:relative;flex:none;width:52px;height:52px;border-radius:50%;overflow:hidden;background:#e2e8f0;display:flex;align-items:center;justify-content:center;font-weight:bold;color:#64748b}.aliga-squad-photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:top}
 .aliga-squad-text{min-width:0}.aliga-squad-text strong{display:block;font-size:13px}.aliga-squad-text em{font-style:normal;color:#64748b}.aliga-squad-text small{display:block;font-size:11px;color:#64748b}
+.aliga-squad-wikitag{display:inline-block;font-size:9px;font-weight:bold;color:#64748b;border:1px solid #cbd5e1;border-radius:3px;padding:0 3px;vertical-align:1px}.aliga-squad-text b{display:block;font-size:11px;color:#b45309;font-weight:normal}
 </style>
 <div class="aliga-results">
  <div class="aliga-hero"><div><div class="aliga-hero-kicker">A-Liga · UEFA · Kvindefodbold</div><h1>Dansk kvindefodbold</h1><p>Resultater, stillinger og europæiske ranglister samlet ét sted</p></div><div class="aliga-hero-mark" aria-hidden="true">⚽</div></div>
@@ -1554,7 +1660,7 @@ function showAligaHoldTeam(button){
   detail.querySelectorAll('[data-hold-tab]').forEach(function(b){var on=b.getAttribute('data-hold-tab')===tab;b.classList.toggle('active',on);b.setAttribute('aria-selected',on?'true':'false');});
   var body=document.getElementById('aligaHoldTabBody');
   if(tab==='info')body.innerHTML=renderAligaHoldInfo(info);
-  else if(tab==='squad')loadAligaHoldSquad(info.clubId,body);
+  else if(tab==='squad')loadAligaHoldSquad(info.clubId,body,info.goals||{});
   else body.innerHTML=html;
  }
  detail.querySelectorAll('[data-hold-tab]').forEach(function(b){b.addEventListener('click',function(){select(b.getAttribute('data-hold-tab'));});});
@@ -1581,30 +1687,33 @@ function renderAligaHoldInfo(i){
  if(i.url)out+='<div class="aliga-hold-note"><a href="'+e(i.url)+'" target="_blank" rel="noopener">Klubbens side på a-liga.dk ↗</a></div>';
  return out;
 }
-function loadAligaHoldSquad(clubId,body){
+function loadAligaHoldSquad(clubId,body,goals){
  if(!clubId){body.innerHTML='<div class="aliga-europa-empty">Truppen kan ikke vises for dette hold.</div>';return;}
- if(aligaSquadCache[clubId]){body.innerHTML=renderAligaSquad(aligaSquadCache[clubId]);return;}
+ if(aligaSquadCache[clubId]){body.innerHTML=renderAligaSquad(aligaSquadCache[clubId],goals);return;}
  body.innerHTML='<div class="aliga-europa-empty">Henter spillere …</div>';
  fetch(location.pathname+'?aligaSquad='+encodeURIComponent(clubId),{headers:{'Accept':'application/json'}}).then(function(r){return r.json();}).then(function(d){
   if(d&&d.players&&d.players.length)aligaSquadCache[clubId]=d;
-  if(aligaHoldTab==='squad'&&document.getElementById('aligaHoldTabBody')===body)body.innerHTML=renderAligaSquad(d);
+  if(aligaHoldTab==='squad'&&document.getElementById('aligaHoldTabBody')===body)body.innerHTML=renderAligaSquad(d,goals);
  }).catch(function(){body.innerHTML='<div class="aliga-europa-empty">Truppen kunne ikke hentes.</div>';});
 }
-function renderAligaSquad(d){
- var e=escapeEuropa;
+function renderAligaSquad(d,goals){
+ var e=function(v){return escapeEuropa(v===0?'0':v);};goals=goals||{};
  if(!d||!d.players||!d.players.length)return '<div class="aliga-europa-empty">'+e(d&&d.error||'Ingen spillere fundet.')+'</div>';
  var groups=[],by={};
  d.players.forEach(function(p){if(!by[p.group]){by[p.group]=[];groups.push(p.group);}by[p.group].push(p);});
  return groups.map(function(g){return '<div class="aliga-europa-group-title">'+e(g)+' · '+by[g].length+'</div><div class="aliga-squad">'+by[g].map(function(p){
-  var inf=p.info||{},ini=String(p.name||'').split(' ').map(function(w){return w.charAt(0);}).slice(0,2).join('');
+  var inf=p.info||{},ini=String(p.name||'').split(' ').map(function(w){return w.charAt(0).toUpperCase();}).slice(0,2).join('');
   var lines=[];
   if(inf['Nationalitet'])lines.push(e(inf['Nationalitet']));
   if(inf['Født'])lines.push('Født '+e(inf['Født']));
   if(inf['Position']&&/^Øvrige/.test(p.group))lines.push(e(inf['Position']));
-  var stats=[];if(inf['Kampe i sæsonen'])stats.push(e(inf['Kampe i sæsonen'])+' kampe');if(inf['Mål i sæsonen'])stats.push(e(inf['Mål i sæsonen'])+' mål');
+  var stats=[];if(inf['Kampe i sæsonen'])stats.push(e(inf['Kampe i sæsonen'])+' kampe');
+  // Mål: A-Ligaens profil, ellers optalt fra kampforløbene (A-Liga-kampe).
+  if(inf['Mål i sæsonen'])stats.push(e(inf['Mål i sæsonen'])+' mål');else if(p.id&&goals[p.id])stats.push(e(goals[p.id])+' mål i ligaen');
+  if(p.note)lines.push('<b>'+e(p.note)+'</b>');
   if(stats.length)lines.push(stats.join(' · '));
-  return '<a class="aliga-squad-player" href="'+e(p.url)+'" target="_blank" rel="noopener"><div class="aliga-squad-photo">'+(p.photo?'<img src="'+e(p.photo)+'" alt="" loading="lazy" onerror="this.remove()">':'')+'<span>'+e(ini)+'</span></div><div class="aliga-squad-text"><strong>'+(p.number?'<em>'+e(p.number)+'</em> ':'')+e(p.name)+'</strong>'+lines.map(function(l){return '<small>'+l+'</small>';}).join('')+'</div></a>';
- }).join('')+'</div>';}).join('')+'<div class="aliga-hold-note">Kilde: a-liga.dk · klik på en spiller for hele profilen</div>';
+  return '<a class="aliga-squad-player" href="'+e(p.url)+'" target="_blank" rel="noopener"><div class="aliga-squad-photo">'+(p.photo?'<img src="'+e(p.photo)+'" alt="" loading="lazy" onerror="this.remove()">':'')+'<span>'+e(ini)+'</span></div><div class="aliga-squad-text"><strong>'+(p.number?'<em>'+e(p.number)+'</em> ':'')+e(p.name)+(p.wikiOnly?' <span class="aliga-squad-wikitag" title="Kun på Wikipedia">W</span>':'')+'</strong>'+lines.map(function(l){return '<small>'+l+'</small>';}).join('')+'</div></a>';
+ }).join('')+'</div>';}).join('')+'<div class="aliga-hold-note">Kilder: a-liga.dk'+(d.wiki?' og <a href="'+e(d.wiki.url)+'" target="_blank" rel="noopener">Wikipedia</a>'+(d.wiki.updated?' (trup opdateret '+e(d.wiki.updated)+')':''):'')+' · <span class="aliga-squad-wikitag">W</span> = kun på Wikipedia · klik på en spiller for profilen</div>';
 }
 
 function showPokalTeam(button){
