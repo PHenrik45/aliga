@@ -345,6 +345,22 @@ function aligaSquad($clubId) {
         $pl['wikiUrl']='https://en.wikipedia.org/wiki/'.rawurlencode(str_replace(' ','_',$pl['article']));
     }
     unset($pl);
+    // Manuelle landsholdsdata (aliga-landshold.php) vinder over Wikipedia.
+    $manual=is_file(__DIR__.'/aliga-landshold.php')?require __DIR__.'/aliga-landshold.php':[];
+    if(is_array($manual) && $manual) {
+        $tokens=array_map(function($p){return aligaNameTokens($p['name']);},$players);
+        foreach($manual as $mn) {
+            $i=aligaMatchPlayer(aligaNameTokens($mn['navn']??''),$tokens); if($i===null) continue;
+            $team=trim((string)($mn['land']??'')); $years=(string)($mn['periode']??'');
+            $e=['team'=>$team,'years'=>$years,'caps'=>isset($mn['kampe'])?(int)$mn['kampe']:null,'goals'=>isset($mn['mål'])?(int)$mn['mål']:null,'active'=>$years===''||preg_match('/[–-]\s*$/u',$years)===1];
+            if($team!=='') {
+                $nat=$players[$i]['national']??['senior'=>null,'youth'=>null,'update'=>''];
+                if(preg_match('/\bU\d{2}\b/',$team)) $nat['youth']=$e; else $nat['senior']=$e;
+                $players[$i]['national']=$nat;
+            }
+            if(empty($players[$i]['info']['Født']) && !empty($mn['født'])) $players[$i]['info']['Født']=aligaBirthDa((string)$mn['født']);
+        }
+    }
     foreach($players as &$pl) $pl['info']=(object)$pl['info']; unset($pl);
     // Faste gruppeorden og sortering efter trøjenummer.
     $order=array_flip(['Keepere','Forsvar','Midtbane','Angreb','Øvrige spillere','Udlejet']);
