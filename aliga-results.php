@@ -975,24 +975,74 @@ if ($matchesHtml!==false) {
     if ($selectedRound===null && $rounds) $selectedRound=array_key_last($rounds);
 }
 
-// Stilling
-$clubs=[]; $leagueTitle='Stilling'; $standingsHtml=aligaFetch('https://www.a-liga.dk/stilling/');
+// Stilling. Siden kan have flere tabeller: i grundspillet én, efter vinterpausen mesterskabsspil og kvalifikations-/nedrykningsspil.
+// Grundspillets stilling forsvinder fra a-liga.dk ved faseskiftet, så den gemmes løbende (cache/grundspil.json) og bruges bagefter
+// som listen over sæsonens 10 A-Liga-hold.
+$clubs=[]; $leagueTitle='Stilling'; $standingTables=[]; $grundspilSaved=null; $aligaLeagueIds=[];
+$standingsHtml=aligaFetch('https://www.a-liga.dk/stilling/');
+$standingPhase=function($title){ $t=mb_strtolower($title,'UTF-8');
+    if(strpos($t,'grundspil')!==false) return 'grundspil';
+    if(strpos($t,'mesterskab')!==false) return 'mesterskab';
+    if(preg_match('/kvalifikation|nedrykning|oprykning|playoff/u',$t)) return 'kvalifikation';
+    return 'andet'; };
+$standingShort=['grundspil'=>'Grundspil','mesterskab'=>'Mesterskabsspil','kvalifikation'=>'Kvalifikationsspil','andet'=>''];
+$standingSeason=function($title){ return preg_match('/(\d{4}\/\d{2})/',$title,$m)?$m[1]:''; };
 if ($standingsHtml!==false) {
-    $xp=aligaDom($standingsHtml); $title=$xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' pool-score-wrap ')]/h2");
-    if ($title->length) $leagueTitle=trim($title->item(0)->textContent);
-    $rows=$xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' league-table ')]/div[contains(concat(' ',normalize-space(@class),' '),' table-row ')]");
-    foreach ($rows as $row) {
-        $rank=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' rank ')]",$row);
-        $matches=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' matches ')]",$row);
-        $goals=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' goals ')]",$row);
-        $vtu=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' vtu ')]",$row);
-        $points=aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' points ')]",$row);
-        $cell=$xp->query(".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' club ')]",$row); $name=''; $logo='';
-        if ($cell->length) { $name=trim($cell->item(0)->textContent); $img=$xp->query('.//img',$cell->item(0)); if ($img->length) { $logo=$img->item(0)->getAttribute('src'); $alt=trim($img->item(0)->getAttribute('alt')); if ($alt!=='') $name=$alt; } }
-        $a=$xp->query('preceding-sibling::a[1]',$row); $url=$a->length?aligaAbs($a->item(0)->getAttribute('href')):'';
-        if ($name!=='') $clubs[]=['rank'=>$rank,'name'=>$name,'logo'=>$logo,'matches'=>$matches,'goals'=>$goals,'vtu'=>$vtu,'points'=>$points,'url'=>$url];
+    $xp=aligaDom($standingsHtml);
+    $col=function($row,$name) use ($xp){ return aligaText($xp,".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' ".$name." ')]",$row); };
+    foreach($xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' pool-score-wrap ')]") as $wrap) {
+        $title=aligaText($xp,'./h2',$wrap); $rowsOut=[];
+        foreach($xp->query(".//div[contains(concat(' ',normalize-space(@class),' '),' league-table ')]/div[contains(concat(' ',normalize-space(@class),' '),' table-row ')]",$wrap) as $row) {
+            $cell=$xp->query(".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' club ')]",$row); $name=''; $logo='';
+            if ($cell->length) { $name=trim($cell->item(0)->textContent); $img=$xp->query('.//img',$cell->item(0)); if ($img->length) { $logo=$img->item(0)->getAttribute('src'); $alt=trim($img->item(0)->getAttribute('alt')); if ($alt!=='') $name=$alt; } }
+            $a=$xp->query('preceding-sibling::a[1]',$row); $url=$a->length?aligaAbs($a->item(0)->getAttribute('href')):'';
+            if ($name!=='') $rowsOut[]=['rank'=>$col($row,'rank'),'name'=>$name,'logo'=>$logo,'matches'=>$col($row,'matches'),'goals'=>$col($row,'goals'),'vtu'=>$col($row,'vtu'),'points'=>$col($row,'points'),'url'=>$url,'line'=>aligaClass($row,'regular-line')];
+        }
+        if($rowsOut) $standingTables[]=['title'=>$title!==''?$title:'Stilling','phase'=>$standingPhase($title),'season'=>$standingSeason($title),'rows'=>$rowsOut];
+    }
+    // Ældre opbygning uden pool-score-wrap: alle rækker i én tabel.
+    if(!$standingTables) {
+        $rowsOut=[];
+        foreach($xp->query("//div[contains(concat(' ',normalize-space(@class),' '),' league-table ')]/div[contains(concat(' ',normalize-space(@class),' '),' table-row ')]") as $row) {
+            $cell=$xp->query(".//div[contains(concat(' ',normalize-space(@class),' '),' tr-col ') and contains(concat(' ',normalize-space(@class),' '),' club ')]",$row); $name=''; $logo='';
+            if ($cell->length) { $name=trim($cell->item(0)->textContent); $img=$xp->query('.//img',$cell->item(0)); if ($img->length) { $logo=$img->item(0)->getAttribute('src'); $alt=trim($img->item(0)->getAttribute('alt')); if ($alt!=='') $name=$alt; } }
+            $a=$xp->query('preceding-sibling::a[1]',$row); $url=$a->length?aligaAbs($a->item(0)->getAttribute('href')):'';
+            if ($name!=='') $rowsOut[]=['rank'=>$col($row,'rank'),'name'=>$name,'logo'=>$logo,'matches'=>$col($row,'matches'),'goals'=>$col($row,'goals'),'vtu'=>$col($row,'vtu'),'points'=>$col($row,'points'),'url'=>$url,'line'=>aligaClass($row,'regular-line')];
+        }
+        if($rowsOut) $standingTables[]=['title'=>'Stilling','phase'=>'andet','season'=>'','rows'=>$rowsOut];
     }
 }
+$grundspilFile=aligaCacheDir()!==false?aligaCacheDir().'/grundspil.json':'';
+$currentGrundspil=null; foreach($standingTables as $t) if($t['phase']==='grundspil') { $currentGrundspil=$t; break; }
+if($currentGrundspil && $grundspilFile!=='') {
+    // Gem grundspillet ved hver hentning, så den sidste udgave før faseskiftet er bevaret.
+    $tmp=$grundspilFile.'.'.getmypid().'.tmp';
+    if(@file_put_contents($tmp,json_encode($currentGrundspil+['saved'=>time()],JSON_UNESCAPED_UNICODE))!==false) @rename($tmp,$grundspilFile); else @unlink($tmp);
+} elseif(!$currentGrundspil && $grundspilFile!=='' && is_file($grundspilFile)) {
+    $g=json_decode((string)@file_get_contents($grundspilFile),true);
+    $season=''; foreach($standingTables as $t) if($t['season']!=='') { $season=$t['season']; break; }
+    if(is_array($g) && !empty($g['rows']) && ($season==='' || ($g['season']??'')==='' || $g['season']===$season)) $grundspilSaved=$g;
+}
+$clubIdOf=function($url){ return preg_match('/clubid=(\d+)/',(string)$url,$m)?$m[1]:''; };
+if($currentGrundspil || count($standingTables)===1) {
+    // Grundspil (eller kun én tabel): som hidtil.
+    $first=$currentGrundspil?:$standingTables[0]; $clubs=$first['rows']; $leagueTitle=$first['title'];
+} elseif($grundspilSaved) {
+    // Efter faseskiftet: sæsonens A-Liga-hold fra det gemte grundspil, med placering i den nye fase.
+    $leagueTitle=$standingTables[0]['title']??'Stilling';
+    foreach($grundspilSaved['rows'] as $r) {
+        $id=$clubIdOf($r['url']); $r['grundspilRank']=$r['rank'];
+        foreach($standingTables as $t) foreach($t['rows'] as $pr) if(($id!=='' && $clubIdOf($pr['url'])===$id) || ($id==='' && $pr['name']===$r['name'])) {
+            $r['phase']=$standingShort[$t['phase']]?:$t['title']; $r['rank']=$pr['rank']; $r['points']=$pr['points']; $r['matches']=$pr['matches']; $r['goals']=$pr['goals']; $r['vtu']=$pr['vtu']; break 2;
+        }
+        $clubs[]=$r;
+    }
+} else {
+    // Ingen gemt grundspil: alle tabellers hold (kan omfatte 1. divisionshold i kvalifikationsspillet).
+    $seen=[]; foreach($standingTables as $t) foreach($t['rows'] as $r) { $k=$clubIdOf($r['url'])?:$r['name']; if(isset($seen[$k])) continue; $seen[$k]=true; $r['phase']=$standingShort[$t['phase']]?:$t['title']; $clubs[]=$r; }
+    $leagueTitle=$standingTables[0]['title']??'Stilling';
+}
+foreach($clubs as $c) { $id=$clubIdOf($c['url']); if($id!=='') $aligaLeagueIds[$id]=true; }
 // Statistik: topscorere (A-Ligaens officielle liste), røde kort (optalt fra kampforløbene)
 // og historik over mestre og pokalvindere (aliga-historik.php).
 $statClubs=[];   // A-Ligaens clubid => ['name','logo'] fra stillingen
@@ -1496,7 +1546,7 @@ $infoSeasonLabel=$infoSeason.'–'.sprintf('%02d',($infoSeason+1)%100);
 foreach($clubs as $club) {
     $key=$overviewNorm($club['name']); if(!isset($aligaTeamOverview[$key])) continue;
     $hk=$infoKey($club['name']); $cid=preg_match('/clubid=(\d+)/',(string)$club['url'],$cm)?$cm[1]:'';
-    $info=['clubId'=>$cid,'url'=>(string)$club['url'],'rank'=>$club['rank'],'points'=>$club['points'],'matches'=>$club['matches'],'season'=>$infoSeasonLabel];
+    $info=['clubId'=>$cid,'url'=>(string)$club['url'],'rank'=>$club['rank'],'points'=>$club['points'],'matches'=>$club['matches'],'season'=>$infoSeasonLabel,'phase'=>(string)($club['phase']??''),'grundspilRank'=>(string)($club['grundspilRank']??'')];
     $info['uefa']=null;
     foreach($uefaClubRows as $u) if(($u['countryCode']??'')==='DEN' && $infoSame($hk,$infoKey($u['club']))) { $info['uefa']=['rank'=>$u['rank'],'total'=>$u['total'],'competition'=>$u['competition']]; break; }
     $info['titles']=[];
@@ -1607,6 +1657,7 @@ foreach($clubs as $club) {
 .aliga-squad-wikitag{display:inline-block;font-size:9px;font-weight:bold;color:#64748b;border:1px solid #cbd5e1;border-radius:3px;padding:0 3px;vertical-align:1px}.aliga-squad-text b{display:block;font-size:11px;color:#b45309;font-weight:normal}
 .aliga-squad-nt{display:block;font-style:normal;font-size:11px;color:#1d4ed8}.aliga-squad-nt.former{color:#64748b}.aliga-squad-nt.youth{color:#0f766e}.aliga-nt-table tr.former td{color:#64748b}.aliga-nt-table small{font-size:10px}.aliga-nt-table a{color:inherit}
 .aliga-squad-former{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.aliga-standings h2.aliga-standings-next{margin-top:26px}.aliga-standings h2 small{font-size:13px;color:#8792a0;font-weight:normal}.aliga-standings-div{display:inline-block;font-size:9px;font-weight:bold;color:#64748b;border:1px solid #cbd5e1;border-radius:3px;padding:0 3px;margin-left:5px;vertical-align:1px}
 </style>
 <div class="aliga-results">
  <div class="aliga-hero"><div><div class="aliga-hero-kicker">A-Liga · UEFA · Kvindefodbold</div><h1>Dansk kvindefodbold</h1><p>Resultater, stillinger og europæiske ranglister samlet ét sted</p></div><div class="aliga-hero-mark" aria-hidden="true">⚽</div></div>
@@ -1675,11 +1726,30 @@ foreach($clubs as $club) {
   </div><?php endif; ?>
   <?php if($liveAdminAllowed): ?><form method="post" id="aligaAddLiveIdForm" hidden><input type="hidden" name="live_ids_action" value="add"><input type="hidden" name="TurneringsID"><input type="hidden" name="GruppeID"><input type="hidden" name="StageID"><input type="hidden" name="Turnering"><input type="hidden" name="Beskrivelse"></form><?php endif; ?>
  </div>
- <div class="aliga-view" id="aligaViewStandings"><div class="aliga-standings"><h2><?= htmlspecialchars($leagueTitle,ENT_QUOTES,'UTF-8') ?></h2>
- <?php if($standingsHtml===false): ?><div class="aliga-no-data">Kunne ikke hente stillingen fra A-Ligaens hjemmeside.</div><?php elseif(!$clubs): ?><div class="aliga-no-data">Der blev ikke fundet nogen hold i stillingen.</div><?php else: ?>
- <table class="aliga-table"><thead><tr><th>#</th><th class="club-heading">KLUB</th><th>KAMPE</th><th>MÅL</th><th>V/U/T</th><th>P</th></tr></thead><tbody>
- <?php foreach($clubs as $club): ?><tr><td class="rank"><?= htmlspecialchars($club['rank'],ENT_QUOTES,'UTF-8') ?></td><td class="club"><?php if($club['url']): ?><a href="<?= htmlspecialchars($club['url'],ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener"><?php endif; ?><?php if($club['logo']): ?><img src="<?= htmlspecialchars($club['logo'],ENT_QUOTES,'UTF-8') ?>" alt="<?= htmlspecialchars($club['name'],ENT_QUOTES,'UTF-8') ?>"><?php endif; ?><?= htmlspecialchars($club['name'],ENT_QUOTES,'UTF-8') ?><?php if($club['url']): ?></a><?php endif; ?></td><td><?= htmlspecialchars($club['matches'],ENT_QUOTES,'UTF-8') ?></td><td><?= htmlspecialchars($club['goals'],ENT_QUOTES,'UTF-8') ?></td><td><?= htmlspecialchars($club['vtu'],ENT_QUOTES,'UTF-8') ?></td><td class="points"><?= htmlspecialchars($club['points'],ENT_QUOTES,'UTF-8') ?></td></tr><?php endforeach; ?>
- </tbody></table><?php endif; ?></div></div>
+ <div class="aliga-view" id="aligaViewStandings"><div class="aliga-standings">
+ <?php
+ $stE=function($v){ return htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8'); };
+ // Én tabel pr. fase. Hold, der ikke er med i A-Ligaen (1. division i kvalifikationsspillet), markeres.
+ $stTable=function($rows,$markOthers) use ($stE,$aligaLeagueIds,$clubIdOf) {
+     $h='<table class="aliga-table"><thead><tr><th>#</th><th class="club-heading">KLUB</th><th>KAMPE</th><th>MÅL</th><th>V/U/T</th><th>P</th></tr></thead><tbody>';
+     foreach($rows as $club) {
+         $other=$markOthers && $aligaLeagueIds && !isset($aligaLeagueIds[$clubIdOf($club['url'])]);
+         $name=($club['logo']?'<img src="'.$stE($club['logo']).'" alt="'.$stE($club['name']).'">':'').$stE($club['name']).($other?' <span class="aliga-standings-div" title="Fra 1. division">1. div</span>':'');
+         $h.='<tr><td class="rank">'.$stE($club['rank']).'</td><td class="club">'.($club['url']?'<a href="'.$stE($club['url']).'" target="_blank" rel="noopener">'.$name.'</a>':$name).'</td><td>'.$stE($club['matches']).'</td><td>'.$stE($club['goals']).'</td><td>'.$stE($club['vtu']).'</td><td class="points">'.$stE($club['points']).'</td></tr>';
+     }
+     return $h.'</tbody></table>';
+ };
+ ?>
+ <?php if($standingsHtml===false): ?><h2><?= $stE($leagueTitle) ?></h2><div class="aliga-no-data">Kunne ikke hente stillingen fra A-Ligaens hjemmeside.</div>
+ <?php elseif(!$standingTables): ?><h2><?= $stE($leagueTitle) ?></h2><div class="aliga-no-data">Der blev ikke fundet nogen hold i stillingen.</div>
+ <?php else: foreach($standingTables as $ti=>$t): ?>
+  <h2<?= $ti?' class="aliga-standings-next"':'' ?>><?= $stE($t['title']) ?></h2>
+  <?= $stTable($t['rows'],$t['phase']!=='grundspil' && count($standingTables)>1) ?>
+ <?php endforeach; if($grundspilSaved): ?>
+  <h2 class="aliga-standings-next"><?= $stE($grundspilSaved['title']) ?> <small>· slutstilling</small></h2>
+  <?= $stTable($grundspilSaved['rows'],false) ?>
+ <?php endif; endif; ?>
+ </div></div>
  <div class="aliga-view" id="aligaViewUefa">
   <div class="aliga-results-header"><h2>UEFA ranking lande – kvinder</h2><a href="https://www.uefa.com/nationalassociations/uefarankings/womenscountry/?year=2027" target="_blank" rel="noopener" style="font-size:11px;color:#777;text-decoration:none">Kilde: UEFA ↗</a></div>
   <?php if($uefaRankingError): ?><div class="aliga-no-data">UEFA-ranglisten kunne ikke hentes eller blev ikke genkendt. Se den officielle rangliste hos <a href="<?= htmlspecialchars($uefaUrl,ENT_QUOTES,'UTF-8') ?>" target="_blank" rel="noopener">UEFA</a>.</div>
@@ -1997,7 +2067,7 @@ function renderAligaHoldInfo(i){
  function none(t){return '<div class="aliga-europa-empty">'+t+'</div>';}
  if(!i||!i.clubId&&!i.rank)return none('Der er ingen klubinfo for dette hold.');
  var facts=[];
- if(i.rank)facts.push(['A-Ligaen '+e(i.season||''),e(i.rank)+'. plads · '+e(i.points)+' point']);
+ if(i.rank)facts.push(['A-Ligaen '+e(i.season||'')+(i.phase?' · '+e(i.phase):''),e(i.rank)+'. plads · '+e(i.points)+' point'+(i.grundspilRank?' <small>(nr. '+e(i.grundspilRank)+' i grundspillet)</small>':'')]);
  facts.push(['UEFA-klubrangering',i.uefa?e(i.uefa.rank)+'. plads · '+Number(i.uefa.total).toLocaleString('da-DK',{minimumFractionDigits:1})+' point':'Ikke på ranglisten']);
  facts.push(['Topscorer i sæsonen',i.topscorer?e(i.topscorer.name)+' · '+e(i.topscorer.goals)+' mål':'Ingen mål registreret']);
  facts.push(['Kort i sæsonen',i.cards?'<span class="aliga-card yellow" title="Gule kort"></span> '+e(i.cards.yellow)+' gule &nbsp; <span class="aliga-card red" title="Røde kort"></span> '+e(i.cards.red)+' røde':'Ingen data']);
