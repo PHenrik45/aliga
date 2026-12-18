@@ -1,4 +1,6 @@
 <?php
+// Kun til include: direkte kald giver 404.
+if (realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? '')) === __FILE__) { http_response_code(404); exit; }
 // config.example.php – kopiér til config.php på serveren og udfyld.
 // config.php er i .gitignore og må aldrig committes.
 return [

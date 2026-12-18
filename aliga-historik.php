@@ -1,4 +1,6 @@
 <?php
+// Kun til include: direkte kald giver 404.
+if (realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? '')) === __FILE__) { http_response_code(404); exit; }
 // Historik: danske mestre og pokalvindere i kvindefodbold.
 // Kilde: Wikipedia ("List of Danish women's football champions" og "Danish Women's Cup"),
 // som bygger på DBU og RSSSF. Hentet 2026-12-08.

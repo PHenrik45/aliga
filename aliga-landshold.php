@@ -1,4 +1,6 @@
 <?php
+// Kun til include: direkte kald giver 404.
+if (realpath((string)($_SERVER['SCRIPT_FILENAME'] ?? '')) === __FILE__) { http_response_code(404); exit; }
 // Supplerende landsholdsdata for spillere, som ingen Wikipedia-udgave har (engelsk, dansk, islandsk, norsk, svensk, hollandsk).
 // Disse oplysninger vinder over de automatisk hentede.
 //   navn:     spillerens navn (matches mod truppen; små stavemåder og mellemnavne er ok)

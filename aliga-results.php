@@ -1658,8 +1658,24 @@ foreach($clubs as $club) {
 .aliga-squad-nt{display:block;font-style:normal;font-size:11px;color:#1d4ed8}.aliga-squad-nt.former{color:#64748b}.aliga-squad-nt.youth{color:#0f766e}.aliga-nt-table tr.former td{color:#64748b}.aliga-nt-table small{font-size:10px}.aliga-nt-table a{color:inherit}
 .aliga-squad-former{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .aliga-standings h2.aliga-standings-next{margin-top:26px}.aliga-standings h2 small{font-size:13px;color:#8792a0;font-weight:normal}.aliga-standings-div{display:inline-block;font-size:9px;font-weight:bold;color:#64748b;border:1px solid #cbd5e1;border-radius:3px;padding:0 3px;margin-left:5px;vertical-align:1px}
+.aliga-pmenu{position:absolute;z-index:30;top:28px;right:28px}.aliga-pmenu[hidden]{display:none}
+.aliga-results.aliga-has-pmenu .aliga-hero-mark{margin-right:46px}
+.aliga-pmenu-btn{display:flex;align-items:center;justify-content:center;width:38px;height:38px;padding:0;border:1px solid rgba(255,255,255,.3);border-radius:10px;background:rgba(255,255,255,.1);color:#fff;cursor:pointer;transition:background .15s}
+.aliga-pmenu-btn:hover,.aliga-pmenu-btn:focus-visible,.aliga-pmenu-btn[aria-expanded="true"]{background:rgba(255,255,255,.22)}
+.aliga-pmenu-panel{position:absolute;top:46px;right:0;width:250px;max-width:calc(100vw - 40px);max-height:70vh;overflow-y:auto;padding:8px;border:1px solid #dce4ed;border-radius:12px;background:#fff;box-shadow:0 14px 36px rgba(5,16,32,.28);color:#17314b;font-family:Arial,sans-serif}
+.aliga-pmenu-panel[hidden]{display:none}
+.aliga-pmenu-title{padding:6px 10px 8px;font-size:10px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:#8792a0}
+.aliga-pmenu-panel ul{list-style:none;margin:0;padding:0}
+.aliga-pmenu-panel li a{display:block;padding:9px 10px;border-radius:8px;color:#17314b;text-decoration:none;font-size:13px;font-weight:600}
+.aliga-pmenu-panel li a:hover,.aliga-pmenu-panel li a:focus-visible{background:#eef3f8}
+.aliga-pmenu-panel li.aktiv a{background:#fff0f3;color:#c82f62}
+.aliga-pmenu-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:9px 10px 3px;border-top:1px solid #e8edf3;font-size:11px;color:#64748b}
+.aliga-pmenu-foot a{color:#1d4ed8;text-decoration:none;white-space:nowrap}.aliga-pmenu-foot a:hover{text-decoration:underline}
+@media(max-width:650px){.aliga-pmenu{top:17px;right:17px}.aliga-pmenu-btn{width:34px;height:34px}.aliga-results.aliga-has-pmenu .aliga-hero-mark{display:none}.aliga-results.aliga-has-pmenu .aliga-hero{padding-right:58px}}
 </style>
 <div class="aliga-results">
+ <div class="aliga-pmenu" id="aligaPmenu" hidden><button type="button" class="aliga-pmenu-btn" id="aligaPmenuBtn" aria-expanded="false" aria-controls="aligaPmenuPanel" aria-label="Projekter" title="Projekter"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
+  <nav class="aliga-pmenu-panel" id="aligaPmenuPanel" aria-label="Projekter" hidden><div class="aliga-pmenu-title">Projekter</div><ul id="aligaPmenuList"></ul><div class="aliga-pmenu-foot"><span id="aligaPmenuUser"></span><a href="/Web/admin/tilmeld.php">Enhed</a></div></nav></div>
  <div class="aliga-hero"><div><div class="aliga-hero-kicker">A-Liga · UEFA · Kvindefodbold</div><h1>Dansk kvindefodbold</h1><p>Resultater, stillinger og europæiske ranglister samlet ét sted</p></div><div class="aliga-hero-mark" aria-hidden="true">⚽</div></div>
  <div class="aliga-nav"><button type="button" class="active" id="aligaTabMatches" onclick="showAligaView('matches')">Kampe</button><button type="button" id="aligaTabLive" onclick="showAligaView('live')">Livescore</button><button type="button" id="aligaTabStandings" onclick="showAligaView('standings')">Stilling</button><button type="button" id="aligaTabHold" onclick="showAligaView('hold')">Hold</button><button type="button" id="aligaTabCl" onclick="showAligaView('cl')">CL Grundspil</button><button type="button" id="aligaTabClTeams" onclick="showAligaView('clTeams')">CL Hold</button><button type="button" id="aligaTabPokal" onclick="showAligaView('pokal')">Pokal</button><button type="button" id="aligaTabBracket" onclick="showAligaView('bracket')">EL Kampe</button><button type="button" id="aligaTabEuropa" onclick="showAligaView('europa')">EL Hold</button><button type="button" id="aligaTabUefa" onclick="showAligaView('uefa')">UEFA ranking lande</button><button type="button" id="aligaTabUefaClubs" onclick="showAligaView('uefaClubs')">UEFA ranking klubber</button><button type="button" id="aligaTabStats" onclick="showAligaView('stats')">Statistik</button><button type="button" id="aligaTabLinks" onclick="showAligaView('links')">Links</button><button type="button" class="aliga-refresh" onclick="refreshAligaPage()" title="Hent de nyeste data">↻ Opdater</button></div>
  <?php
@@ -2331,4 +2347,30 @@ function updateAligaRoundButtons(){
  buttons[1].disabled=select.selectedIndex>=select.options.length-1;
 }
 updateAligaRoundButtons();
+// Projektmenu: hentes fra aliga-menu.php, som kræver det fælles adgangssystem.
+// Uden tilmelding (redirect) eller uden adgang (403) forbliver menuen skjult.
+(function(){
+ var box=document.getElementById('aligaPmenu'),btn=document.getElementById('aligaPmenuBtn'),panel=document.getElementById('aligaPmenuPanel');
+ if(!box||!window.fetch)return;
+ var url=location.pathname.replace(/[^\/]*$/,'')+'aliga-menu.php';
+ fetch(url,{credentials:'same-origin',redirect:'manual',cache:'no-store',headers:{'Accept':'application/json'}}).then(function(r){
+  if(r.type==='opaqueredirect'||!r.ok||(r.headers.get('Content-Type')||'').indexOf('application/json')<0)return null;
+  return r.json();
+ }).then(function(d){
+  if(!d||!Array.isArray(d.projekter)||!d.projekter.length)return;
+  var list=document.getElementById('aligaPmenuList');
+  d.projekter.forEach(function(p){
+   var li=document.createElement('li'),a=document.createElement('a');
+   a.href=String(p.url||'');a.textContent=String(p.titel||'');
+   if(p.aktiv){li.className='aktiv';a.setAttribute('aria-current','page');}
+   li.appendChild(a);list.appendChild(li);
+  });
+  document.getElementById('aligaPmenuUser').textContent=String(d.navn||'');
+  box.hidden=false;box.parentNode.classList.add('aliga-has-pmenu');
+ }).catch(function(){});
+ function setOpen(open){panel.hidden=!open;btn.setAttribute('aria-expanded',open?'true':'false');}
+ btn.addEventListener('click',function(e){e.stopPropagation();setOpen(panel.hidden);});
+ document.addEventListener('click',function(e){if(!panel.hidden&&!box.contains(e.target))setOpen(false);});
+ document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!panel.hidden){setOpen(false);btn.focus();}});
+})();
 </script>
