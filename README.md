@@ -6,11 +6,10 @@ PHP-side der samler resultater, stillinger, livescore og UEFA-data for dansk kvi
 
 | Fil | Indhold |
 |---|---|
-| `index.php` | Indgang – inkluderer `aliga-results.php` |
+| `index.php` | Indgang – inkluderer `aliga-results.php`. Offentlig side: bruger `adgang_bruger()` og viser den fælles menu med `adgang_dropdown()` |
 | `aliga-results.php` | Henter data (A-Liga, Bold.dk, UEFA, DBU) og viser fanerne |
 | `aliga-historik.php` | Danske mestre og pokalvindere gennem tiden (Statistik-fanen). Tilføj en række, når en sæson eller finale er afgjort |
 | `aliga-landshold.php` | Manuelle landsholdsdata for spillere, som Wikipedia mangler (Hold → Spillere/Landshold). Vinder over de automatiske data |
-| `aliga-menu.php` | Menuen (ikonet øverst til højre) som JSON: hvem der er logget ind og links fra `adgang_projekter()`. Kræver det fælles adgangssystem i `/Web/admin/`; uden tilmelding eller adgang vises menuen ikke, men resten af siden er offentlig |
 | `config.example.php` | Skabelon til `config.php` (ligger kun på serveren) |
 
 ## Konfiguration
